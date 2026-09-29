@@ -1091,6 +1091,7 @@ final class Bench {
             default:
                 answer(["error": "files open PATH…|import PATH|export PATH|menu"])
             }
+
         case "permit":
             // What sites were allowed, the question under the page and the
             // pop-up notice (see Permissions.swift) — read anywhere, answered
@@ -1137,6 +1138,47 @@ final class Bench {
                         }
                         .padding(24)
                         .frame(width: 560)
+                        .background(scheme == .dark ? Color(white: 0.12) : Color(white: 0.96))
+                        .environment(\.colorScheme, scheme)
+                    }
+                }
+                let renderer = ImageRenderer(content: card)
+                renderer.scale = 2
+                guard let image = renderer.nsImage, let tiff = image.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
+                      let png = rep.representation(using: .png, properties: [:])
+                else { answer(["error": "nothing drawn"]); return }
+                try? png.write(to: URL(fileURLWithPath: path))
+                answer(["path": path])
+                return
+            case "click-page": WebNotifications.shared.clickLast(from: "page", browser: browser)
+            case "click-worker": WebNotifications.shared.clickLast(from: "worker", browser: browser)
+            default: break
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { answer(state()) }
+
+        case "translate":
+            // The page on screen, translated or put back as View › Translate
+            // does it, and what the translator knows of it. A test run marks
+            // each piece instead of translating it (see Translate.swift).
+            let translator = Translator.shared
+            guard let tab = find(request, in: browser) ?? browser.active else { answer(["error": "no tab"]); return }
+            switch request["action"] as? String {
+            case "on":
+                guard Store.testing else { answer(["error": "translate on only works on a --test run"]); return }
+                translator.translate(tab, browser: browser)
+            case "off":
+                translator.showOriginal(tab)
+            case "read":
+                translator.read(tab, browser: browser)
+            default: break
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                let progress = translator.progress[tab.id]
+                answer(["language": translator.read[tab.id]?.code ?? "", "target": translator.target.languageCode?.identifier ?? "",
+                        "translated": translator.translated.contains(tab.id), "offered": translator.offered == tab.id,
+                        "sent": progress?.sent ?? 0, "done": progress?.done ?? 0])
+            }
+
         case "autofill":
             // Addresses and cards kept, and what hangs from the box the caret
             // is in — a strong password included (see AutoFill.swift). Kept
@@ -1188,8 +1230,6 @@ final class Bench {
                         .environment(\.colorScheme, scheme)
                     }
                 }
-                let renderer = ImageRenderer(content: card)
-                renderer.scale = 2
                 let renderer = ImageRenderer(content: views)
                 renderer.scale = 1.5
                 guard let image = renderer.nsImage, let tiff = image.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
@@ -1198,32 +1238,6 @@ final class Bench {
                 try? png.write(to: URL(fileURLWithPath: path))
                 answer(["path": path])
                 return
-            case "click-page": WebNotifications.shared.clickLast(from: "page", browser: browser)
-            case "click-worker": WebNotifications.shared.clickLast(from: "worker", browser: browser)
-            default: break
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { answer(state()) }
-        case "translate":
-            // The page on screen, translated or put back as View › Translate
-            // does it, and what the translator knows of it. A test run marks
-            // each piece instead of translating it (see Translate.swift).
-            let translator = Translator.shared
-            guard let tab = find(request, in: browser) ?? browser.active else { answer(["error": "no tab"]); return }
-            switch request["action"] as? String {
-            case "on":
-                guard Store.testing else { answer(["error": "translate on only works on a --test run"]); return }
-                translator.translate(tab, browser: browser)
-            case "off":
-                translator.showOriginal(tab)
-            case "read":
-                translator.read(tab, browser: browser)
-            default: break
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                let progress = translator.progress[tab.id]
-                answer(["language": translator.read[tab.id]?.code ?? "", "target": translator.target.languageCode?.identifier ?? "",
-                        "translated": translator.translated.contains(tab.id), "offered": translator.offered == tab.id,
-                        "sent": progress?.sent ?? 0, "done": progress?.done ?? 0])
             default: break
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
