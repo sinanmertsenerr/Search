@@ -76,10 +76,11 @@
                                        test run: pages on this Mac opened as File › Open File… opens them, or
                                        bookmarks in from or out to an HTML file, without the panels; menu:
                                        the File and Bookmarks menus' lines, with their keys
-    ./bench permit [allow|deny|set HOST KIND allow|block|ask|forget [HOST]|popup-open|popup-allow|pause|click-page|click-worker|picture PATH]
+    ./bench permit [allow|deny|set HOST KIND allow|block|ask|forget [HOST]|popup-open|popup-allow|pause|click-page|click-worker|picture PATH|ask KIND|pop]
                                        what sites were allowed, the question at the top of the page, the pop-up notice,
                                        what the tab on screen has of the camera, microphone and screen; answering
-                                       and changing them only on a --test run, where notifications are kept, not shown
+                                       and changing them only on a --test run, where notifications are kept, not shown;
+                                       ask KIND and pop: the page on screen asking for it, or opening a window by itself
     ./bench front                      test run: the window on screen, in front and key, for a page that only asks
                                        for the camera, location or the screen while focused (pages on puts it away)
     ./bench translate ID [on|off|read]  what the page is written in, and whether it is translated; on (test run:
@@ -313,6 +314,8 @@ def main(argv):
                 request["host"], request["kind"], request["choice"] = args[1], args[2], args[3]
             elif args[0] == "forget" and len(args) == 2:
                 request["host"] = args[1]
+            elif args[0] == "ask" and len(args) == 2:
+                request["kind"] = args[1]
             elif args[0] == "picture":
                 if len(args) != 2: sys.exit("usage: bench permit picture PATH")
                 request["path"] = os.path.abspath(args[1])
