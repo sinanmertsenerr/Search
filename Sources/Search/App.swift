@@ -453,12 +453,17 @@ struct ContentView: View {
                                 .transition(.move(edge: .top).combined(with: .opacity))
                         }
                         TranslateNotice(tab: tab, browser: browser)
+                        if browser.locationRefused {
+                            LocationNotice(browser: browser)
+                                .transition(.move(edge: .top).combined(with: .opacity))
+                        }
                     }
                     .padding(.top, 10)
                     .padding(.horizontal, 16)
                 }
                 .animation(Motion.settle, value: browser.asking)
                 .animation(Motion.settle, value: browser.blockedPopup)
+                .animation(Motion.settle, value: browser.locationRefused)
                 .animation(Motion.quick, value: browser.suggesting)
                 .animation(Motion.quick, value: browser.autofilling)
                 .overlay(alignment: browser.prefs.zoomSpot.alignment) { zoomNote }
