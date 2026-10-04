@@ -440,9 +440,9 @@ struct ContentView: View {
                     }
                 }
                 // A site asking for something of yours, a window it tried to
-                // open by itself, and a page in another language offered in
-                // yours: at the top of its page, where Chrome and Safari ask,
-                // not at the foot where nobody looks.
+                // open by itself, and a page in another language: at the top
+                // of its page, where Chrome and Safari ask, not at the foot
+                // where nobody looks.
                 .overlay(alignment: .top) {
                     VStack(spacing: 8) {
                         if let ask = browser.asking {
@@ -454,11 +454,13 @@ struct ContentView: View {
                             PopupNotice(blocked: blocked, browser: browser)
                                 .transition(.move(edge: .top).combined(with: .opacity))
                         }
-                        TranslateNotice(tab: tab, browser: browser)
                         if browser.locationRefused {
                             LocationNotice(browser: browser)
                                 .transition(.move(edge: .top).combined(with: .opacity))
                         }
+                        // A page in another language offered in yours, and the
+                        // translation under way (see Translate.swift).
+                        TranslateNotice(tab: tab, browser: browser)
                     }
                     .padding(.top, 10)
                     .padding(.horizontal, 16)
