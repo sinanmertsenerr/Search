@@ -77,6 +77,7 @@ iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 # from here (see ClaudeLink.swift), so a person who only downloaded Search
 # has it too.
 cp mcp/search_mcp.py "$APP/Contents/Resources/search_mcp.py"
+cp mcp/search_client.py "$APP/Contents/Resources/search_client.py"
 rm -rf "$ICONSET"
 
 cat > "$APP/Contents/Info.plist" <<PLIST

@@ -1,27 +1,72 @@
 ---
 name: search-bench
 description: >
-  Drive the Search macOS browser from the repo-root ./bench command: open
-  flask-marked bench tabs, wait for load, read text, run JavaScript, click,
-  type, submit, screenshot the page, probe window chrome, and install or
-  press Chrome extensions. Use when the user asks to test Search, drive the
-  browser, run ./bench, open a page in Search, screenshot a tab, check a
-  panel, or exercise an extension, and when they run /search-bench.
+  Drive the Search macOS browser via ./sweb (fast zero-schema agent CLI),
+  mcp/search_client.py (Python Code Mode), the search MCP server, or repo-root
+  ./bench (browser chrome/extension testing). Use when the user asks to browse,
+  fetch/scrape pages, test Search, drive the browser, run ./sweb or ./bench,
+  screenshot a tab, check a panel, or exercise an extension, and when they run
+  /search-bench.
 metadata:
-  short-description: Drive Search with ./bench
+  short-description: Drive Search fast (./sweb, MCP, ./bench)
 ---
 
-# Search bench
+# Search Browser Automation
 
-Search is a native Mac browser in this repo. Drive the running app with `./bench` from the repo root. `./bench help` is the command syntax. This file is how to use it without touching the browser a person has open.
+Search is a native Mac browser with a warm local Unix-socket daemon (`bench.sock`). Pick the fastest path for your runtime before calling any tool:
+
+## Fast Path Decision Table
+
+| Runtime / Task | Fastest Path | Why |
+|---|---|---|
+| **Sandboxed MCP agent** (Antigravity default shell sandbox blocks `AF_UNIX` `bench.sock`) | **`search` MCP**: `browse`, `batch(settle:false)`, `read_page(diff/selector)`, `computer(action="screenshot", scale=0.5, inline=false)` | Zero approval prompts; 1-turn compound calls eliminate schema & turn ping-pong |
+| **Unsandboxed shell / Claude Code / terminal** (web reading, forms, scraping, dev audits) | **`./sweb`** (`fetch`, `multi`, `flow --no-settle`, `read --diff --selector`, `act`) | 0 MCP schema turns, `a.*` refs, cross-call diff, pull-model spill-to-disk |
+| **Multi-step logic, loops, filtering, assertions** (unsandboxed Python) | **Code Mode**: `python3 -c "from mcp.search_client import SearchClient; ..."` | 1 LLM turn; intermediate DOMs stay in Python, never bloat context |
+| **Browser UI / chrome / window / extensions** (`probe`, `ui`, `ext-*`, `resize`, `key`) | **`./bench --test`** (or `./bench --world NAME`) | Legacy dev-harness verbs live on `./bench` |
+
+## Top 5 Copy-Paste Recipes
+
+```bash
+# 1. One-shot page read / text / JS / dev audit (opens -> waits -> extracts -> auto-closes)
+./sweb fetch https://example.com --text
+./sweb fetch http://localhost:3000 --audit --idle --viewport --selector 'main'
+
+# 2. Parallel multi-URL fetch (up to 12 concurrent tabs on bench.sock, default 6)
+./sweb multi https://a.example https://b.example https://c.example --text --workers 8
+
+# 3. Declarative multi-step flow in 1 call (--no-settle skips 120ms pauses; auto-closes on error)
+./sweb flow --open http://localhost:3000 --close --no-settle --output last --steps \
+  '[{"do":"fill","ref":"r2","value":"hello"},{"do":"key","keys":"Enter"},{"do":"wait","text":"Results"},{"do":"read","viewport_only":true}]'
+
+# 4. Interactive ref + cross-call diff loop (state persisted in /tmp/sweb-state-*)
+./sweb open http://localhost:3000 && ./sweb read --viewport
+./sweb act click r3 --no-settle && ./sweb read --diff
+./sweb shot /tmp/page.jpg --scale 0.5 && ./sweb close
+
+# 5. Python "Code Mode" (loops, filtering, assertions in 1 turn — zero DOM bloat)
+python3 -c '
+from mcp.search_client import SearchClient
+c = SearchClient()
+res = c.browse(urls=["https://example.com", "https://example.org"], mode="js", js="document.title")
+print([r.get("value") for r in res["results"]])
+'
+```
+
+*(Pass `--world test` to `./sweb` or `SearchClient(world="test")` to target a test world; run `./sweb --help` for all flags. Oversized text outputs auto-spill to `/tmp/sweb-out-*.txt` with head/tail preview.)*
+
+---
+
+# Search bench (`./bench` Dev & Chrome Harness)
+
+Drive Search's chrome, panels, window, and extensions with `./bench` from the repo root. `./bench help` prints the full command syntax. This section covers worlds, safety, and `./bench` commands without touching the browser a person has open.
 
 ## Which process
 
 Every command goes to one world. Pass the same flag on every call.
 
-| Flag | Whose browser | Socket folder |
+| Flag (`./bench` / `./sweb`) | Whose browser | Socket folder |
 |---|---|---|
-| `--test` | World `test` | `~/Library/Application Support/Search (test)/` |
+| `--test` / `--world test` | World `test` | `~/Library/Application Support/Search (test)/` |
 | `--world NAME` | World `NAME` (lowercase letters, digits, hyphens) | `~/Library/Application Support/Search (NAME)/` |
 | none | The installed browser they actually use | `~/Library/Application Support/Search/` |
 
@@ -29,7 +74,7 @@ Use a test world for any work that changes chrome, installs or removes extension
 
 `select`, `key`, `resize`, and `ext-answer` fail on the installed browser. `--yes` skips an extension's install dialog only on a test run.
 
-On the installed browser, only when they asked you to drive that window: `tabs`, `probe`, and page commands against bench tabs. Leave `ui`, `select`, `key`, `resize`, and every `ext-*` command for a test world unless they named that change on their own browser. `look` and `sidebar` are saved preferences.
+On the installed browser, only when they asked you to drive that window: `tabs`, `probe`, and page commands against bench tabs (or `./sweb` / MCP). Leave `ui`, `select`, `key`, `resize`, and every `ext-*` command for a test world unless they named that change on their own browser. `look` and `sidebar` are saved preferences.
 
 ## Get a test world listening
 
@@ -60,9 +105,11 @@ If `./bench tabs` (no flag) is not listening, ask them to turn on **Settings ›
 - `go`, `click`, `type`, `submit`, `eval`, `text`, `shot`, and `sleep` act on whichever tab id you pass. Pass a `⚗` id unless they named one of their tabs.
 - Bench tabs are not selected, not stored in the session, and not written to history. A bench page you have not selected is laid out off-screen at 1280×800. That is the page `shot` captures.
 - Close the ids you opened when you finish, including when a later command fails. Turning the socket off closes leftover bench tabs.
-- Send one `./bench` call at a time to a world. A command that never answers is cut off at about 25 seconds. `wait` uses the seconds you pass (default 20) plus a few.
+- **Concurrency:** `bench.sock` accepts multiple concurrent clients (`listen` backlog 64). Parallel reads and multi-URL fetches across *distinct* tabs work safely up to 12 workers (default 6) via `./sweb multi` or `SearchClient.browse(urls=...)`; serialize mutating actions (`click`, `type`, `fill`, `navigate`, `ui`, `resize`) targeting the *same* tab or window chrome. A command that never answers is cut off at about 25 seconds (`a.batch` 170 s; `wait` uses the seconds you pass plus a few).
 
-## A page
+## A page (legacy `./bench` syntax)
+
+For page workflows, prefer `./sweb fetch|multi|flow` above (1 process, refs, auto-wait, auto-close). The legacy `./bench` commands remain useful for quick CSS-selector probes and full-PNG captures:
 
 ```bash
 id=$(./bench --test open https://example.com)
@@ -121,12 +168,13 @@ Poll `extensions` until `busy` is `""`. Then read `loaded`, `errors`, and `repor
 
 ## Failures
 
-The script exits non-zero and prints `error: …`. Trust that string.
+Both `./bench` and `./sweb` exit non-zero (`1` runtime/refused, `2` usage) and print `error: …` on stderr. Trust that string.
 
 - `isn't listening` — the process is down, or the switch is off. See above.
+- `Permission denied connecting to Search socket` — you are inside a shell sandbox that blocks `AF_UNIX`; switch to the `search` MCP tools (`browse`/`batch`) or run outside the sandbox.
 - `no tab` — the id is stale. Run `tabs`.
 - `not a bench tab` — `close` was aimed at their tab.
 - `only works on a --test run`, or `only in a test run` — `select`, `key`, `resize`, or `ext-answer` was aimed at the installed browser.
 - `no popup open` — `ext-press` that id, then shot or eval the popup.
-- `unknown command` — run `./bench help`. The script is ahead of this file.
+- `unknown command` — run `./bench help` or `./sweb --help`. The script is ahead of this file.
 - `open needs a url` — the string was not an address. See the scheme rules above.
