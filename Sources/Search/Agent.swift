@@ -1,4 +1,5 @@
 import AppKit
+import CoreText
 import ImageIO
 import UniformTypeIdentifiers
 import WebKit
@@ -94,7 +95,14 @@ extension Bench {
     /// be throttled again, as every page nobody is looking at is.
     private func engage(_ tab: Tab) {
         let web = tab.web
-        Agent.visible(web, true)
+        let alreadyEngaged = Agent.resting[tab.id] != nil
+            && Agent.engaged[tab.id]?.web === web
+            && Agent.engaged[tab.id]?.window === web.window
+            && web.window != nil
+        if !alreadyEngaged {
+            Agent.visible(web, true)
+            Agent.engaged[tab.id] = Agent.Engagement(web: web, window: web.window)
+        }
         if let room = web.window as? Room, rooms[tab.id] === room {
             if room.firstResponder !== web { room.makeFirstResponder(web) }
             if !room.claimsKey {
@@ -114,6 +122,7 @@ extension Bench {
 
     private func disengage(_ tab: Tab) {
         Agent.resting[tab.id] = nil
+        Agent.engaged[tab.id] = nil
         guard let web = tab.built else { return }
         if let room = rooms[tab.id], room.claimsKey {
             room.claimsKey = false
@@ -135,6 +144,48 @@ extension Bench {
         }
     }
 
+    /// Executes an `Agent.page` operation in `Web.world` on either the main
+    /// frame (`frame == nil`) or a cross-origin subframe. Warm frames invoke a
+    /// tiny stub calling `window.__claude.run(op, args)`; cold frames (or a
+    /// frame whose document reloaded silently) bootstrap `window.__claude` and
+    /// invoke `run` in a single evaluation.
+    private func runPage(_ verb: String, _ arguments: [String: Any], on tab: Tab, in frame: WKFrameInfo? = nil, _ then: @escaping (Result<[String: Any], Agent.Failure>) -> Void) {
+        let web = tab.web
+        let payload: [String: Any] = ["op": verb, "args": arguments]
+        func bootstrap() {
+            web.callAsyncJavaScript(Agent.page, arguments: payload, in: frame, in: Web.world) { result in
+                MainActor.assumeIsolated {
+                    switch result {
+                    case .success(let value):
+                        Agent.markWarm(tab: tab, frame: frame, web: web)
+                        then(.success((value as? [String: Any]) ?? ["value": Bench.plain(value)]))
+                    case .failure(let error):
+                        then(.failure(Agent.Failure(said: Agent.said(error))))
+                    }
+                }
+            }
+        }
+        guard Agent.isWarm(tab: tab, frame: frame, web: web) else {
+            bootstrap()
+            return
+        }
+        web.callAsyncJavaScript(Agent.pageFast, arguments: payload, in: frame, in: Web.world) { result in
+            MainActor.assumeIsolated {
+                switch result {
+                case .success(let value):
+                    if let dict = value as? [String: Any], dict[Agent.pageCold] as? Bool == true {
+                        Agent.clearWarm(tab.id, frame: frame)
+                        bootstrap()
+                        return
+                    }
+                    then(.success((value as? [String: Any]) ?? ["value": Bench.plain(value)]))
+                case .failure(let error):
+                    then(.failure(Agent.Failure(said: Agent.said(error))))
+                }
+            }
+        }
+    }
+
     /// Search's side of the page (Agent.page) asked one thing.
     private func page(_ verb: String, _ request: [String: Any], on tab: Tab, _ then: @escaping (Result<[String: Any], Agent.Failure>) -> Void) {
         var arguments: [String: Any] = ["verb": verb]
@@ -145,27 +196,25 @@ extension Bench {
         // the verb runs in the frame, and a place it answers with is turned
         // into the page's own coordinates, where the pointer goes.
         guard let ref = arguments["ref"] as? String, let far = Agent.far(ref) else {
-            run(Agent.page, ["args": arguments], on: tab, in: Web.world, then)
+            runPage(verb, arguments, on: tab, in: nil, then)
             return
         }
         arguments["ref"] = far.ref
         if let to = arguments["toRef"] as? String, let farTo = Agent.far(to), farTo.alias == far.alias { arguments["toRef"] = farTo.ref }
-        Agent.frame(far.alias, of: tab) { info in
+        Agent.frame(far.alias, of: tab) { [weak self] info in
+            guard let self else { return }
             guard let info else { then(.failure(Agent.Failure(said: "frame \(far.alias) is gone — read the page again"))); return }
-            tab.web.callAsyncJavaScript(Agent.page, arguments: ["args": arguments], in: info, in: Web.world) { result in
-                MainActor.assumeIsolated {
-                    switch result {
-                    case .failure(let error): then(.failure(Agent.Failure(said: Agent.said(error))))
-                    case .success(let value):
-                        var out = (value as? [String: Any]) ?? ["value": Bench.plain(value)]
-                        guard let x = out["x"] as? Double, let y = out["y"] as? Double else { then(.success(out)); return }
-                        let size = CGSize(width: out["width"] as? Double ?? 0, height: out["height"] as? Double ?? 0)
-                        Agent.onPage(CGRect(origin: CGPoint(x: x, y: y), size: size), from: info, in: tab.web) { place in
-                            out["x"] = Double(place.minX)
-                            out["y"] = Double(place.minY)
-                            if size.width > 0 || size.height > 0 { out["width"] = Double(place.width); out["height"] = Double(place.height) }
-                            then(.success(out))
-                        }
+            self.runPage(verb, arguments, on: tab, in: info) { result in
+                switch result {
+                case .failure(let error): then(.failure(error))
+                case .success(var out):
+                    guard let x = out["x"] as? Double, let y = out["y"] as? Double else { then(.success(out)); return }
+                    let size = CGSize(width: out["width"] as? Double ?? 0, height: out["height"] as? Double ?? 0)
+                    Agent.onPage(CGRect(origin: CGPoint(x: x, y: y), size: size), from: info, in: tab.web) { place in
+                        out["x"] = Double(place.minX)
+                        out["y"] = Double(place.minY)
+                        if size.width > 0 || size.height > 0 { out["width"] = Double(place.width); out["height"] = Double(place.height) }
+                        then(.success(out))
                     }
                 }
             }
@@ -176,8 +225,13 @@ extension Bench {
     /// it: each frame's lines follow the page's, their refs named after the
     /// frame (f2.r7) and their places in the page's coordinates.
     private func everywhere(_ verb: String, _ request: [String: Any], on tab: Tab, _ then: @escaping (Result<[String: Any], Agent.Failure>) -> Void) {
-        page(verb, request, on: tab) { main in
-            guard case .success(var out) = main, request["ref"] == nil else { then(main); return }
+        page(verb, request, on: tab) { [weak self] main in
+            guard let self else { return }
+            guard case .success(var out) = main else { then(main); return }
+            let hasFrames = (out.removeValue(forKey: "hasFrames") as? Bool) ?? true
+            let hasRef = (request["ref"] as? String).map { !$0.isEmpty } ?? false
+            let hasSelector = (request["selector"] as? String).map { !$0.isEmpty } ?? false
+            guard out["error"] == nil, !hasRef, !hasSelector, hasFrames else { then(.success(out)); return }
             Agent.farFrames(of: tab) { frames in
                 guard !frames.isEmpty else { then(.success(out)); return }
                 var arguments: [String: Any] = ["verb": verb]
@@ -185,30 +239,28 @@ extension Bench {
                 var parts = Array(repeating: [String](), count: frames.count)
                 var left = frames.count
                 for (index, frame) in frames.enumerated() {
-                    tab.web.callAsyncJavaScript(Agent.page, arguments: ["args": arguments], in: frame.info, in: Web.world) { result in
-                        MainActor.assumeIsolated {
-                            let lines: [String] = {
-                                guard case .success(let value) = result, let got = value as? [String: Any] else { return [] }
-                                if verb == "a.find" { return got["found"] as? [String] ?? [] }
-                                return (got["page"] as? String ?? "").split(separator: "\n").dropFirst(2).map(String.init)
-                            }()
-                            Agent.onPage(.zero, from: frame.info, in: tab.web) { origin in
-                                let viewport = tab.web.bounds.size
-                                parts[index] = lines.map { Agent.moved($0, to: frame.alias, by: origin.origin, within: viewport) }
-                                left -= 1
-                                guard left == 0 else { return }
-                                if verb == "a.find" {
-                                    let found = (out["found"] as? [String] ?? []) + parts.flatMap { $0 }
-                                    out["found"] = Array(found.prefix(request["max"] as? Int ?? 20))
-                                } else {
-                                    var text = out["page"] as? String ?? ""
-                                    for (n, frame) in frames.enumerated() where !parts[n].isEmpty {
-                                        text += "\n— in frame \(frame.alias) (\(frame.info.request.url?.absoluteString.prefix(80) ?? "")):\n" + parts[n].joined(separator: "\n")
-                                    }
-                                    out["page"] = text
+                    self.runPage(verb, arguments, on: tab, in: frame.info) { result in
+                        let lines: [String] = {
+                            guard case .success(let got) = result else { return [] }
+                            if verb == "a.find" { return got["found"] as? [String] ?? [] }
+                            return (got["page"] as? String ?? "").split(separator: "\n").dropFirst(2).map(String.init)
+                        }()
+                        Agent.onPage(.zero, from: frame.info, in: tab.web) { origin in
+                            let viewport = tab.web.bounds.size
+                            parts[index] = lines.map { Agent.moved($0, to: frame.alias, by: origin.origin, within: viewport) }
+                            left -= 1
+                            guard left == 0 else { return }
+                            if verb == "a.find" {
+                                let found = (out["found"] as? [String] ?? []) + parts.flatMap { $0 }
+                                out["found"] = Array(found.prefix(request["max"] as? Int ?? 20))
+                            } else {
+                                var text = out["page"] as? String ?? ""
+                                for (n, frame) in frames.enumerated() where !parts[n].isEmpty {
+                                    text += "\n— in frame \(frame.alias) (\(frame.info.request.url?.absoluteString.prefix(80) ?? "")):\n" + parts[n].joined(separator: "\n")
                                 }
-                                then(.success(out))
+                                out["page"] = text
                             }
+                            then(.success(out))
                         }
                     }
                 }
@@ -249,7 +301,7 @@ extension Bench {
             if let size = Agent.size(request) { Agent.sizes[tab.id] = size }
             if request["show"] as? Bool == true, yours { browser.select(tab) } else { house(tab) }
             if request["wait"] as? Bool == false { answer(describe(tab)); return }
-            wait(for: tab, until: Date().addingTimeInterval(request["seconds"] as? Double ?? 20)) { [weak self] out in
+            wait(for: tab, until: Date().addingTimeInterval(request["seconds"] as? Double ?? 20), ticket: ticket) { [weak self] out in
                 answer(self?.decorated(out, tab) ?? out)
             }
 
@@ -303,6 +355,7 @@ extension Bench {
                 stage.layoutSubtreeIfNeeded()
             } else {
                 tab.web.removeFromSuperview()
+                Agent.engaged[tab.id] = nil
             }
             ready(tab)
             let front = tab.id == browser.activeID
@@ -325,9 +378,11 @@ extension Bench {
             let mark = UUID().uuidString
             tab.web.evaluateJavaScript("window.__claudeOld = '\(mark)'", in: nil, in: Web.world) { [weak self] _ in
                 MainActor.assumeIsolated {
+                    guard let self, !ticket.cancelled else { return }
+                    Agent.clearWarm(tab.id)
                     tab.reload()
-                    self?.arrived(tab, unmarked: mark, within: 1.5) {
-                        self?.wait(for: tab, until: limit) { _ in told() }
+                    self.arrived(tab, unmarked: mark, within: 1.5, ticket: ticket) { [weak self] in
+                        self?.wait(for: tab, until: limit, ticket: ticket) { _ in told() }
                     }
                 }
             }
@@ -341,7 +396,63 @@ extension Bench {
                 guard let web = Address.url(from: to), Bench.web(web) else { answer(["error": "a.navigate needs a web address, back, forward, reload, hard or empty"]); return }
                 url = web
             }
+            // No-op history moves return promptly instead of spinning `arrived()`.
+            if (to == "back" && !tab.web.canGoBack) || (to == "forward" && !tab.web.canGoForward) {
+                answer(decorated(describe(tab), tab))
+                return
+            }
+            let shouldWait = request["wait"] as? Bool ?? true
+            let currentURL = tab.web.url
+            let isHashOnly: Bool = {
+                guard let target = url, let current = currentURL,
+                      !tab.loading, !tab.hollow, !tab.isBlank,
+                      target.absoluteString.contains("#") else { return false }
+                return Agent.sameDocument(current, target)
+            }()
+            if !shouldWait {
+                if isHashOnly, let target = url {
+                    tab.web.callAsyncJavaScript("location.href = target;", arguments: ["target": target.absoluteString], in: nil, in: Web.world) { _ in }
+                    var out = describe(tab)
+                    out["url"] = target.absoluteString
+                    answer(decorated(out, tab))
+                    return
+                }
+                Agent.clearWarm(tab.id)
+                switch to {
+                case "back": tab.back()
+                case "forward": tab.forward()
+                case "reload": tab.reload()
+                case "hard": tab.hardReload()
+                case "empty": tab.reloadEmptied()
+                default: if let url { tab.go(to: url) }
+                }
+                answer(decorated(describe(tab), tab))
+                return
+            }
             let limit = Date().addingTimeInterval(request["seconds"] as? Double ?? 20)
+            if isHashOnly, let target = url {
+                tab.web.callAsyncJavaScript(Agent.hashNavigate, arguments: ["target": target.absoluteString], in: nil, in: Web.world) { [weak self] result in
+                    MainActor.assumeIsolated {
+                        guard let self, !ticket.cancelled else { return }
+                        switch result {
+                        case .success(let value):
+                            if tab.loading || (tab.built?.isLoading ?? false) {
+                                self.wait(for: tab, until: limit, ticket: ticket) { [weak self] out in answer(self?.decorated(out, tab) ?? out) }
+                                return
+                            }
+                            var out = self.describe(tab)
+                            if let resolved = (value as? [String: Any])?["url"] as? String, !resolved.isEmpty {
+                                out["url"] = resolved
+                            }
+                            answer(self.decorated(out, tab))
+                        case .failure:
+                            tab.go(to: target)
+                            self.wait(for: tab, until: limit, ticket: ticket) { [weak self] out in answer(self?.decorated(out, tab) ?? out) }
+                        }
+                    }
+                }
+                return
+            }
             // The page there now is marked, in Search's world, so the new one
             // is known by not having the mark — even one that loads before
             // anyone sees it loading, as a page from this Mac does. A mark of
@@ -349,8 +460,12 @@ extension Bench {
             // WebKit's back-forward cache with an older call's mark still on
             // it, and a plain one had that page waited on for the whole cap.
             let mark = UUID().uuidString
+            let beforeURL = currentURL
             tab.web.evaluateJavaScript("window.__claudeOld = '\(mark)'", in: nil, in: Web.world) { [weak self] _ in
                 MainActor.assumeIsolated {
+                    guard let self, !ticket.cancelled else { return }
+                    let wasLoading = tab.loading || (tab.built?.isLoading ?? false)
+                    Agent.clearWarm(tab.id)
                     switch to {
                     case "back": tab.back()
                     case "forward": tab.forward()
@@ -364,8 +479,14 @@ extension Bench {
                     case "empty": tab.reloadEmptied()
                     default: if let url { tab.go(to: url) }
                     }
-                    self?.arrived(tab, unmarked: mark, within: to == "empty" ? 5 : to == "hard" ? 3 : 1.5) {
-                        self?.wait(for: tab, until: limit) { out in answer(self?.decorated(out, tab) ?? out) }
+                    if !wasLoading && to != "hard" && to != "empty" && (tab.loading || (tab.built?.isLoading ?? false)) {
+                        self.wait(for: tab, until: limit, ticket: ticket) { [weak self] out in answer(self?.decorated(out, tab) ?? out) }
+                        return
+                    }
+                    self.arrived(tab, unmarked: mark, within: to == "empty" ? 5 : to == "hard" ? 3 : 1.5,
+                                 movedFrom: (to == "back" || to == "forward") ? beforeURL : nil,
+                                 ticket: ticket) { [weak self] in
+                        self?.wait(for: tab, until: limit, ticket: ticket) { [weak self] out in answer(self?.decorated(out, tab) ?? out) }
                     }
                 }
             }
@@ -378,44 +499,96 @@ extension Bench {
             let text = request["text"] as? String
             let idle = request["idle"] as? Bool == true
             guard selector != nil || text != nil || idle else {
-                wait(for: tab, until: limit) { [weak self] out in answer(self?.decorated(out, tab) ?? out) }
+                wait(for: tab, until: limit, ticket: ticket) { [weak self] out in answer(self?.decorated(out, tab) ?? out) }
                 return
             }
-            var quiet: Date?
-            func poll() {
+            if idle {
+                var quiet: Date?
+                func pollIdle() {
+                    guard !ticket.cancelled else { return }
+                    guard let web = tab.built else { answer(["error": "tab is gone"]); return }
+                    web.callAsyncJavaScript(Agent.idle, arguments: [:], in: nil, in: .page) { result in
+                        MainActor.assumeIsolated {
+                            guard !ticket.cancelled else { return }
+                            switch result {
+                            case .success(let value) where (value as? [String: Any])?["idle"] as? Bool == true:
+                                // Idle is idle for half a second, not between two requests.
+                                if let since = quiet, Date().timeIntervalSince(since) >= 0.5 {
+                                    var out: [String: Any] = ["ok": true, "idle": true]
+                                    // Open longer than a page's request takes: a
+                                    // stream, a long poll — not waited on, and said.
+                                    if let long = (value as? [String: Any])?["long"] as? Int, long > 0 { out["longRequests"] = long }
+                                    answer(out)
+                                    return
+                                }
+                                if quiet == nil { quiet = Date() }
+                            default: quiet = nil
+                            }
+                            guard Date() < limit else { answer(["error": "the page kept loading or fetching for the whole wait", "timeout": true]); return }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { pollIdle() }
+                        }
+                    }
+                }
+                pollIdle()
+                return
+            }
+            var checkedOnce = false
+            func watch() {
                 guard !ticket.cancelled else { return }
-                let body = idle ? Agent.idle : Agent.present
-                tab.web.callAsyncJavaScript(body, arguments: ["selector": selector ?? "", "text": text ?? ""], in: nil, in: idle ? .page : Web.world) { result in
+                let remaining = limit.timeIntervalSinceNow
+                if checkedOnce && remaining <= 0 {
+                    answer(["error": "not there after the wait", "timeout": true])
+                    return
+                }
+                checkedOnce = true
+                guard let web = tab.built else {
+                    answer(["error": "tab is gone"])
+                    return
+                }
+                let sliceMs = remaining > 0 ? max(1, Int(min(remaining, 5.0) * 1000)) : 0
+                web.callAsyncJavaScript(
+                    Agent.watchPresent,
+                    arguments: ["selector": selector ?? "", "text": text ?? "", "timeoutMs": sliceMs],
+                    in: nil,
+                    in: Web.world
+                ) { result in
                     MainActor.assumeIsolated {
+                        guard !ticket.cancelled else { return }
                         switch result {
-                        case .success(let value) where value as? Bool == true || (value as? [String: Any])?["idle"] as? Bool == true:
-                            // Idle is idle for half a second, not between two requests.
-                            guard idle else { answer(["ok": true]); return }
-                            if let since = quiet, Date().timeIntervalSince(since) >= 0.5 {
-                                var out: [String: Any] = ["ok": true, "idle": true]
-                                // Open longer than a page's request takes: a
-                                // stream, a long poll — not waited on, and said.
-                                if let long = (value as? [String: Any])?["long"] as? Int, long > 0 { out["longRequests"] = long }
-                                answer(out)
+                        case .success(let value):
+                            if let dict = value as? [String: Any] {
+                                if dict["found"] as? Bool == true { answer(["ok": true]); return }
+                                if let err = dict["syntaxError"] as? String { answer(["error": err]); return }
+                            } else if value as? Bool == true {
+                                answer(["ok": true])
                                 return
                             }
-                            if quiet == nil { quiet = Date() }
-                        // A selector that can't be read never will be.
-                        case .failure(let error) where Agent.said(error).contains("SyntaxError"): answer(["error": Agent.said(error)]); return
-                        default: quiet = nil
+                            guard Date() < limit else {
+                                answer(["error": "not there after the wait", "timeout": true])
+                                return
+                            }
+                            watch()
+                        case .failure(let error):
+                            let msg = Agent.said(error)
+                            // A selector that can't be read never will be.
+                            if msg.contains("SyntaxError") { answer(["error": msg]); return }
+                            // Navigation or frame swap interrupted JS — retry until deadline.
+                            guard Date() < limit else {
+                                answer(["error": "not there after the wait", "timeout": true])
+                                return
+                            }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { watch() }
                         }
-                        guard Date() < limit else { answer(["error": idle ? "the page kept loading or fetching for the whole wait" : "not there after the wait", "timeout": true]); return }
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { poll() }
                     }
                 }
             }
-            poll()
+            watch()
 
         case "a.read", "a.find", "a.text", "a.fill", "a.scroll", "a.focus", "a.upload":
             guard let tab = agentTab(request, in: browser) else { answer(noTab); return }
             ready(tab)
             (verb == "a.read" || verb == "a.find" ? everywhere : page)(verb, request, tab) { result in
-                if case .success(var out) = result, verb == "a.read" || verb == "a.text" {
+                if case .success(var out) = result, out["error"] == nil, verb == "a.read" || verb == "a.text" {
                     out["tab"] = Bench.short(tab)
                     answer(out)
                     return
@@ -465,13 +638,14 @@ extension Bench {
                     return
                 }
                 let count = button == "double" ? 2 : button == "triple" ? 3 : 1
+                let shouldSettle = request["settle"] as? Bool ?? true
                 let press = { (at: NSPoint, found: [String: Any]) in
                     for n in 1...count {
                         self.mouse(tab.web, at: at, kinds: [.leftMouseDown, .leftMouseUp], clicks: n, mods: mods)
                     }
                     var out: [String: Any] = ["ok": true, "at": found["at"] ?? []]
                     if let note = found["note"] as? String { out["note"] = note }
-                    self.settled(tab, out, answer)
+                    self.settled(tab, out, wait: shouldSettle, flushMouse: !shouldSettle, ticket: ticket, answer)
                 }
                 // The pointer arrives first, as a hand's does — and what that
                 // sets off can move the target: a menu open from the last
@@ -506,10 +680,11 @@ extension Bench {
                     // picture, anything draggable — would start AppKit's own
                     // drag, which follows the real pointer and drops wherever
                     // it is, in any app. The page is told the drag instead.
+                    let shouldSettle = request["settle"] as? Bool ?? true
                     if from["draggable"] as? Bool == true {
                         let arguments: [String: Any] = ["x": from["x"] ?? 0, "y": from["y"] ?? 0, "toX": onto["x"] ?? 0, "toY": onto["y"] ?? 0]
                         self.page("a.dnd", arguments, on: tab) { result in
-                            if case .success(let out) = result { self.settled(tab, out, answer) } else { reply(result) }
+                            if case .success(let out) = result { self.settled(tab, out, wait: shouldSettle, ticket: ticket, answer) } else { reply(result) }
                         }
                         return
                     }
@@ -521,7 +696,7 @@ extension Bench {
                         self.mouse(tab.web, at: spot, kinds: [.leftMouseDragged], clicks: 1, mods: [])
                     }
                     self.mouse(tab.web, at: end, kinds: [.leftMouseUp], clicks: 1, mods: [])
-                    self.settled(tab, ["ok": true, "from": from["at"] ?? [], "to": onto["at"] ?? []], answer)
+                    self.settled(tab, ["ok": true, "from": from["at"] ?? [], "to": onto["at"] ?? []], wait: shouldSettle, flushMouse: !shouldSettle, ticket: ticket, answer)
                 }
             }
 
@@ -530,12 +705,13 @@ extension Bench {
             guard let text = request["text"] as? String else { answer(["error": "a.type needs text"]); return }
             ready(tab)
             let keys = request["keys"] as? Bool == true
+            let shouldSettle = request["settle"] as? Bool ?? true
             let go = { [weak self] (note: Any?) in
                 guard let self else { return }
                 self.typeText(text, into: tab.web, keys: keys) {
                     var out: [String: Any] = ["ok": true, "typed": text.count]
                     if let note { out["note"] = note }
-                    self.settled(tab, out, answer)
+                    self.settled(tab, out, wait: shouldSettle, ticket: ticket, answer)
                 }
             }
             guard request["ref"] != nil || request["selector"] != nil || request["x"] != nil else { go(nil); return }
@@ -562,6 +738,7 @@ extension Bench {
                 return
             }
             let times = max(1, min(100, request["repeat"] as? Int ?? 1))
+            let shouldSettle = request["settle"] as? Bool ?? true
             page("a.active", [:], on: tab) { [weak self] focused in
                 guard let self else { return }
                 // Space, Enter or an arrow on a select opens its menu, which
@@ -571,7 +748,9 @@ extension Bench {
                     answer(["error": "a select has the focus — choose with form_input (ref \(out["ref"] ?? "?"))"])
                     return
                 }
-                self.pressAll(Array(repeating: chords, count: times).flatMap { $0 }, on: tab.web) { self.settled(tab, ["ok": true], answer) }
+                self.pressAll(Array(repeating: chords, count: times).flatMap { $0 }, on: tab.web) {
+                    self.settled(tab, ["ok": true], wait: shouldSettle, ticket: ticket, answer)
+                }
             }
 
         case "a.shot":
@@ -584,19 +763,20 @@ extension Bench {
             // twice the density, as a Retina screen shows it.
             if let x = request["x"] as? Double, let y = request["y"] as? Double,
                let w = request["w"] as? Double, let h = request["h"] as? Double {
-                picture(tab.web, of: CGRect(x: x, y: y, width: w, height: h), quality: quality, density: 2 * scale, answer)
+                picture(tab.web, of: CGRect(x: x, y: y, width: w, height: h), quality: quality, density: 2 * scale, ticket: ticket, answer)
                 return
             }
             guard request["ref"] != nil || request["selector"] != nil else {
-                picture(tab.web, of: nil, quality: quality, density: scale, answer)
+                picture(tab.web, of: nil, quality: quality, density: scale, ticket: ticket, answer)
                 return
             }
             page("a.rect", request, on: tab) { [weak self] result in
+                guard !ticket.cancelled else { return }
                 switch result {
                 case .success(let out):
                     guard let x = out["x"] as? Double, let y = out["y"] as? Double, let w = out["width"] as? Double, let h = out["height"] as? Double
                     else { answer(["error": "no picture of that"]); return }
-                    self?.picture(tab.web, of: CGRect(x: x, y: y, width: w, height: h), quality: quality, density: scale, answer)
+                    self?.picture(tab.web, of: CGRect(x: x, y: y, width: w, height: h), quality: quality, density: scale, ticket: ticket, answer)
                 case .failure(let error): answer(["error": error.said])
                 }
             }
@@ -647,8 +827,25 @@ extension Bench {
             // A recording, as Claude in Chrome's gif_creator makes one: the
             // frames the MCP server kept, each with what was done drawn on it,
             // written into the Downloads folder.
-            guard let frames = request["frames"] as? [[String: Any]], !frames.isEmpty else { answer(["error": "a.gif needs frames"]); return }
-            let options = request["options"] as? [String: Any] ?? [:]
+            guard let rawFrames = request["frames"] as? [[String: Any]], !rawFrames.isEmpty else { answer(["error": "a.gif needs frames"]); return }
+            let rawOptions = request["options"] as? [String: Any] ?? [:]
+            let parsedFrames: [Agent.GIFFrame] = rawFrames.compactMap { frame in
+                guard let jpeg = frame["jpeg"] as? String else { return nil }
+                return Agent.GIFFrame(
+                    jpegBase64: jpeg,
+                    pageWidth: (frame["pageWidth"] as? Double) ?? (frame["pageWidth"] as? NSNumber)?.doubleValue,
+                    click: (frame["click"] as? [Double]) ?? (frame["click"] as? [NSNumber])?.map(\.doubleValue),
+                    drag: (frame["drag"] as? [Double]) ?? (frame["drag"] as? [NSNumber])?.map(\.doubleValue),
+                    label: frame["label"] as? String
+                )
+            }
+            guard !parsedFrames.isEmpty else { answer(["error": "the GIF couldn't be written: no frame could be read"]); return }
+            let parsedOptions = Agent.GIFOptions(
+                showClickIndicators: rawOptions["showClickIndicators"] as? Bool ?? true,
+                showDragPaths: rawOptions["showDragPaths"] as? Bool ?? true,
+                showActionLabels: rawOptions["showActionLabels"] as? Bool ?? true,
+                showProgressBar: rawOptions["showProgressBar"] as? Bool ?? true
+            )
             var name = ((request["name"] as? String).map { ($0 as NSString).lastPathComponent } ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if name.isEmpty || name.hasPrefix(".") { name = "recording-\(Int(Date().timeIntervalSince1970)).gif" }
@@ -658,15 +855,31 @@ extension Bench {
             var file = folder.appendingPathComponent(name)
             let stem = (name as NSString).deletingPathExtension
             var n = 2
-            while FileManager.default.fileExists(atPath: file.path) {
+            while FileManager.default.fileExists(atPath: file.path) || Agent.pendingGIFPaths.contains(file.path) {
                 file = folder.appendingPathComponent("\(stem) \(n).gif")
                 n += 1
             }
-            do {
-                let size = try Agent.gif(frames, options: options, to: file)
-                answer(["path": file.path, "frames": frames.count, "bytes": size])
-            } catch {
-                answer(["error": "the GIF couldn't be written: \(error.localizedDescription)"])
+            let targetFile = file
+            let frameCount = rawFrames.count
+            Agent.pendingGIFPaths.insert(targetFile.path)
+            Task { @MainActor in
+                defer { Agent.pendingGIFPaths.remove(targetFile.path) }
+                let encodeTask = Task.detached(priority: .userInitiated) { () -> Result<Int, Error> in
+                    do {
+                        return .success(try Agent.encodeGIF(parsedFrames, options: parsedOptions, to: targetFile))
+                    } catch {
+                        return .failure(error)
+                    }
+                }
+                ticket.onCancel { encodeTask.cancel() }
+                let outcome = await encodeTask.value
+                guard !ticket.cancelled else { return }
+                switch outcome {
+                case .success(let size):
+                    answer(["path": targetFile.path, "frames": frameCount, "bytes": size])
+                case .failure(let error):
+                    answer(["error": "the GIF couldn't be written: \(error.localizedDescription)"])
+                }
             }
 
         case "a.console":
@@ -695,13 +908,14 @@ extension Bench {
         case "a.batch":
             guard let steps = request["steps"] as? [[String: Any]], !steps.isEmpty else { answer(["error": "a.batch needs steps"]); return }
             var results: [[String: Any]] = []
+            var defaultId: String? = (request["id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             func next(_ index: Int) {
                 // Answered for already — out of time, or the script is gone:
                 // no step more.
                 guard !ticket.cancelled else { return }
                 guard index < steps.count else { answer(["results": results]); return }
                 var step = steps[index]
-                if step["id"] == nil, let id = request["id"] { step["id"] = id }
+                if step["id"] == nil, let id = defaultId { step["id"] = id }
                 let name = step["do"] as? String ?? ""
                 guard name.hasPrefix("a."), name != "a.batch" else {
                     results.append(["error": "not a step: \(name)"])
@@ -710,6 +924,15 @@ extension Bench {
                 }
                 agent(name, step, browser: browser, ticket: ticket) { out in
                     results.append(out)
+                    if out["error"] == nil {
+                        if name == "a.open", let openedId = out["id"] as? String, !openedId.isEmpty {
+                            defaultId = openedId
+                        } else if name == "a.close", let closed = (out["closed"] as? String)?.lowercased(),
+                                  let current = defaultId?.lowercased(),
+                                  closed.hasPrefix(current) || current.hasPrefix(closed) {
+                            defaultId = nil
+                        }
+                    }
                     if out["error"] != nil, request["keepGoing"] as? Bool != true {
                         answer(["results": results, "stopped": index])
                         return
@@ -743,17 +966,30 @@ extension Bench {
 
     /// After a click or a key: a beat for what it set off, and if that was a
     /// page loading, until it has — so the next read is of the new page.
-    private func settled(_ tab: Tab, _ out: [String: Any], _ answer: @escaping ([String: Any]) -> Void) {
+    /// Pass `wait: false` (`settle: false`) to skip the 120 ms delay.
+    private func settled(_ tab: Tab, _ out: [String: Any], wait shouldSettle: Bool = true, flushMouse: Bool = false, ticket: Ticket? = nil, _ answer: @escaping ([String: Any]) -> Void) {
+        guard shouldSettle else {
+            if flushMouse, let web = tab.built {
+                Agent.afterMouse(web) { [weak self] in
+                    guard let self, ticket?.cancelled != true else { return }
+                    answer(self.decorated(out, tab))
+                }
+            } else {
+                guard ticket?.cancelled != true else { return }
+                answer(decorated(out, tab))
+            }
+            return
+        }
         let before = tab.address
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
-            guard let self else { return }
+            guard let self, ticket?.cancelled != true else { return }
             var out = out
             guard tab.loading else {
                 if tab.address != before { out["url"] = tab.address?.absoluteString ?? "" }
                 answer(decorated(out, tab))
                 return
             }
-            wait(for: tab, until: Date().addingTimeInterval(15)) { page in
+            wait(for: tab, until: Date().addingTimeInterval(15), ticket: ticket) { page in
                 out["navigated"] = ["url": page["url"] ?? "", "title": page["title"] ?? "", "timeout": page["timeout"] ?? false]
                 answer(self.decorated(out, tab))
             }
@@ -761,24 +997,34 @@ extension Bench {
     }
 
     /// Once a new page has begun in the tab — it is loading, or it is a
-    /// document without the mark a.navigate left — or the time is up, for a
-    /// move within the page, which starts nothing.
-    private func arrived(_ tab: Tab, unmarked mark: String, within seconds: Double, _ then: @escaping () -> Void) {
+    /// document without the mark a.navigate left, or (for history moves) its
+    /// URL moved — or the time is up.
+    private func arrived(_ tab: Tab, unmarked mark: String, within seconds: Double, movedFrom: URL? = nil, ticket: Ticket? = nil, _ then: @escaping () -> Void) {
         let started = Date()
         func look() {
-            guard !tab.loading, Date().timeIntervalSince(started) < seconds else { then(); return }
-            tab.web.evaluateJavaScript("window.__claudeOld !== '\(mark)'", in: nil, in: Web.world) { result in
+            guard ticket?.cancelled != true else { return }
+            guard !tab.loading, !(tab.built?.isLoading ?? false), Date().timeIntervalSince(started) < seconds else { then(); return }
+            if let movedFrom, let current = tab.built?.url, current != movedFrom {
+                then()
+                return
+            }
+            guard let web = tab.built else { then(); return }
+            web.evaluateJavaScript("window.__claudeOld !== '\(mark)'", in: nil, in: Web.world) { result in
                 MainActor.assumeIsolated {
+                    guard ticket?.cancelled != true else { return }
                     if case .success(let fresh) = result, fresh as? Bool == true { then(); return }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { look() }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { look() }
                 }
             }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { look() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { look() }
     }
 
     private func forget(_ tab: Tab) {
         Agent.resting.removeValue(forKey: tab.id)?.cancel()
+        Agent.engaged[tab.id] = nil
+        Agent.clearWarm(tab.id)
+        Agent.aliases[tab.id] = nil
         Agent.sizes[tab.id] = nil
         Agent.next[tab.id] = nil
         Agent.asked[tab.id] = nil
@@ -931,7 +1177,7 @@ extension Bench {
     /// for one element's part of it.
     /// `density`: pixels to a page pixel — below 1 for a smaller picture,
     /// 2 for a closer look. The coordinates reported stay the page's.
-    private func picture(_ web: WKWebView, of rect: CGRect?, quality: Double, density: Double = 1, _ answer: @escaping ([String: Any]) -> Void) {
+    private func picture(_ web: WKWebView, of rect: CGRect?, quality: Double, density: Double = 1, ticket: Ticket, _ answer: @escaping ([String: Any]) -> Void) {
         let scale = web.pageZoom * web.magnification
         let whole = CGRect(x: 0, y: 0, width: web.bounds.width / scale, height: web.bounds.height / scale)
         let area = (rect ?? whole).intersection(whole)
@@ -948,29 +1194,36 @@ extension Bench {
         shot.snapshotWidth = NSNumber(value: Double(size.width))
         web.takeSnapshot(with: shot) { image, error in
             MainActor.assumeIsolated {
-                guard let image, size.width > 0, size.height > 0,
-                      let rep = NSBitmapImageRep(
-                        bitmapDataPlanes: nil, pixelsWide: Int(size.width), pixelsHigh: Int(size.height),
-                        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-                        colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
+                guard !ticket.cancelled else { return }
+                let targetWidth = Int(size.width)
+                let targetHeight = Int(size.height)
+                var imageRect = NSRect(origin: .zero, size: image?.size ?? .zero)
+                guard let image, targetWidth > 0, targetHeight > 0,
+                      let cgImage = image.cgImage(forProposedRect: &imageRect, context: nil, hints: nil)
                 else {
                     answer(["error": error?.localizedDescription ?? "no picture"])
                     return
                 }
-                rep.size = size
-                NSGraphicsContext.saveGraphicsState()
-                NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
-                NSColor.white.setFill()
-                NSRect(origin: .zero, size: size).fill()
-                image.draw(in: NSRect(origin: .zero, size: size))
-                NSGraphicsContext.restoreGraphicsState()
-                guard let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: max(0.1, min(1, quality))]) else {
-                    answer(["error": "no picture"])
-                    return
+                let clampedQuality = max(0.1, min(1.0, quality))
+                let left = Int(area.minX)
+                let top = Int(area.minY)
+                let pageWidth = Int(area.width.rounded())
+                let pageHeight = Int(area.height.rounded())
+                Task { @MainActor in
+                    let encodeTask = Task.detached(priority: .userInitiated) {
+                        Agent.encodeJPEG(cgImage, width: targetWidth, height: targetHeight, quality: clampedQuality)
+                    }
+                    ticket.onCancel { encodeTask.cancel() }
+                    let encoded = await encodeTask.value
+                    guard !ticket.cancelled else { return }
+                    guard let encoded else {
+                        answer(["error": "no picture"])
+                        return
+                    }
+                    answer(["jpeg": encoded, "width": targetWidth, "height": targetHeight,
+                            "left": left, "top": top, "pageWidth": pageWidth,
+                            "pageHeight": pageHeight, "density": density])
                 }
-                answer(["jpeg": jpeg.base64EncodedString(), "width": Int(size.width), "height": Int(size.height),
-                        "left": Int(area.minX), "top": Int(area.minY), "pageWidth": Int(area.width.rounded()),
-                        "pageHeight": Int(area.height.rounded()), "density": density])
             }
         }
     }
@@ -1286,6 +1539,80 @@ enum Agent {
     return !!(document.body && document.body.innerText.indexOf(text) >= 0);
     """#
 
+    /// Event-driven wait for a selector or visible text: checks immediately,
+    /// then uses MutationObserver for <5 ms resolution when the DOM mutates.
+    static let watchPresent = #"""
+    return await new Promise(function (resolve) {
+      function check() {
+        if (selector) return !!document.querySelector(selector);
+        return !!(document.body && document.body.innerText.indexOf(text) >= 0);
+      }
+      try {
+        if (check()) { resolve({ found: true }); return; }
+      } catch (e) {
+        resolve({ syntaxError: String(e && e.message ? (e.name || 'SyntaxError') + ': ' + e.message : e) });
+        return;
+      }
+      var ms = Number(timeoutMs) || 0;
+      if (ms <= 0) { resolve({ found: false }); return; }
+      var done = false, observer = null, timer = null, tick = null, defer = null, last = -100;
+      function finish(result) {
+        if (done) return;
+        done = true;
+        if (observer) { try { observer.disconnect(); } catch (e) {} observer = null; }
+        if (timer) { clearTimeout(timer); timer = null; }
+        if (tick) { clearInterval(tick); tick = null; }
+        if (defer) { clearTimeout(defer); defer = null; }
+        window.removeEventListener('load', probe);
+        resolve(result);
+      }
+      function probe() {
+        if (done) return;
+        last = performance.now();
+        try {
+          if (check()) finish({ found: true });
+        } catch (e) {
+          finish({ syntaxError: String(e && e.message ? (e.name || 'SyntaxError') + ': ' + e.message : e) });
+        }
+      }
+      function onMutation() {
+        if (done) return;
+        if (selector) { probe(); return; }
+        var elapsed = performance.now() - last;
+        if (elapsed >= 16) {
+          if (defer) { clearTimeout(defer); defer = null; }
+          probe();
+        } else if (!defer) {
+          defer = setTimeout(function () { defer = null; probe(); }, Math.max(1, 16 - elapsed));
+        }
+      }
+      try {
+        observer = new MutationObserver(onMutation);
+        observer.observe(document.documentElement || document, {
+          childList: true,
+          subtree: true,
+          characterData: true,
+          attributes: true
+        });
+      } catch (e) {}
+      window.addEventListener('load', probe);
+      tick = setInterval(probe, 250);
+      timer = setTimeout(function () { finish({ found: false }); }, ms);
+    });
+    """#
+
+    /// Same-document hash navigation: updates `location.href` so `hashchange`
+    /// and anchor scrolling fire, then yields one frame (capped at 50 ms).
+    static let hashNavigate = #"""
+    location.href = target;
+    await new Promise(function (done) {
+      var over = false, end = function () { if (!over) { over = true; done(); } };
+      requestAnimationFrame(end);
+      setTimeout(end, 50);
+    });
+    return { url: location.href };
+    """#
+
     /// Idle once the page has loaded and has no request of its own open —
     /// leaving out the ones open for ten seconds or more, a stream or a long
     /// poll that may never end, which are counted instead.
@@ -1461,376 +1788,521 @@ enum Agent {
     return { since: box ? box.since : 'now', requests: out.slice(-400) };
     """#
 
+    /// Sentinel key returned by `pageFast` when a frame has not yet been
+    /// bootstrapped with `window.__claude` (e.g. after a silent same-URL reload).
+    static let pageCold = "__searchClaudeCold"
+
+    /// Fast-path stub for frames where `window.__claude` is already cached.
+    static let pageFast = #"""
+    if (typeof window.__claude === 'object' && window.__claude && window.__claude.v === 1 && typeof window.__claude.run === 'function') {
+      return window.__claude.run(op, args);
+    }
+    return { __searchClaudeCold: true };
+    """#
+
     /// Reading, finding, filling, scrolling and pointing, in Search's world.
+    /// Bootstrapped once per frame onto `window.__claude = { v: 1, run }` and
+    /// immediately invoked in the same evaluation on cold frames.
     /// Refs are kept here, per element, for as long as the element lives.
     /// Frames from the same site are read as part of the page; a frame from
     /// another site is run through this on its own (see Bench.everywhere),
     /// its refs named after it.
     static let page = #"""
-    var S = window.__claude || (window.__claude = { byId: new Map(), ids: new WeakMap(), next: 1 });
-    if (S.byId.size > 5000) S.byId.forEach(function (w, id) { if (!w.deref()) S.byId.delete(id); });
-    function refOf(el) {
-      var id = S.ids.get(el);
-      if (!id) { id = 'r' + (S.next++); S.ids.set(el, id); S.byId.set(id, new WeakRef(el)); }
-      return id;
-    }
-    function byRef(ref) {
-      var w = S.byId.get(String(ref).replace(/^\[|\]$/g, ''));
-      var el = w && w.deref();
-      if (!el || !el.isConnected) throw new Error('ref ' + ref + ' is gone — read the page again');
-      return el;
-    }
-    function target() {
-      if (args.ref) return byRef(args.ref);
-      if (args.selector) {
-        var el = document.querySelector(args.selector);
-        if (!el) throw new Error('nothing matches ' + args.selector);
-        return el;
-      }
-      throw new Error('needs a ref or a selector');
-    }
-    function clean(s, n) { s = (s || '').replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n - 1) + '…' : s; }
-    function win(el) { return (el.ownerDocument && el.ownerDocument.defaultView) || window; }
-    function frameDoc(f) { try { var d = f.contentDocument; return d && d.documentElement ? d : null; } catch (e) { return null; } }
-    // Where an element of a frame from the same site is on the top page.
-    function box(el) {
-      var r = el.getBoundingClientRect(), x = 0, y = 0, w = win(el);
-      try {
-        while (w && w !== window && w.frameElement) {
-          var f = w.frameElement, fr = f.getBoundingClientRect();
-          x += fr.left + f.clientLeft; y += fr.top + f.clientTop;
-          w = win(f);
+    if (!(typeof window.__claude === 'object' && window.__claude && window.__claude.v === 1 && typeof window.__claude.run === 'function')) {
+      window.__claude = (function () {
+        var S = { byId: new Map(), ids: new WeakMap(), next: 1 };
+        function refOf(el) {
+          var id = S.ids.get(el);
+          if (!id) { id = 'r' + (S.next++); S.ids.set(el, id); S.byId.set(id, new WeakRef(el)); }
+          return id;
         }
-      } catch (e) {}
-      return { left: r.left + x, top: r.top + y, right: r.right + x, bottom: r.bottom + y, width: r.width, height: r.height };
-    }
-    function visible(el, r) {
-      if (!r.width && !r.height) return false;
-      var st = win(el).getComputedStyle(el);
-      return st.visibility !== 'hidden' && st.display !== 'none' && st.opacity !== '0';
-    }
-    // What is under a point of the top page, through frames from the same site.
-    function hitAt(x, y) {
-      var h = document.elementFromPoint(x, y), ox = 0, oy = 0;
-      while (h && (h.tagName === 'IFRAME' || h.tagName === 'FRAME')) {
-        var d = frameDoc(h);
-        if (!d) break;
-        var r = h.getBoundingClientRect();
-        ox += r.left + h.clientLeft; oy += r.top + h.clientTop;
-        var inner = d.elementFromPoint(x - ox, y - oy);
-        if (!inner) break;
-        h = inner;
-      }
-      return h;
-    }
-    function deepActive() {
-      var a = document.activeElement;
-      while (a && (a.tagName === 'IFRAME' || a.tagName === 'FRAME')) { var d = frameDoc(a); if (!d) break; a = d.activeElement; }
-      return a;
-    }
-    function selectOf(el) { return el ? (el.tagName === 'SELECT' ? el : (el.closest && el.closest('select'))) : null; }
-    function draggableOf(el) {
-      for (var n = el; n && n.nodeType === 1; n = n.parentElement) {
-        var d = n.getAttribute('draggable');
-        if (d === 'true') return n;
-        if (d === 'false') return null;
-        if ((n.tagName === 'A' && n.hasAttribute('href')) || n.tagName === 'IMG') return n;
-      }
-      return null;
-    }
-    var INPUT_ROLE = { checkbox: 'checkbox', radio: 'radio', range: 'slider', button: 'button', submit: 'button', reset: 'button', image: 'button', file: 'file', color: 'button' };
-    function role(el) {
-      var r = el.getAttribute('role');
-      if (r) return r.split(' ')[0];
-      var t = el.tagName;
-      if (t === 'A') return el.hasAttribute('href') ? 'link' : null;
-      if (t === 'BUTTON' || t === 'SUMMARY') return 'button';
-      if (t === 'INPUT') { var ty = (el.type || 'text').toLowerCase(); return ty === 'hidden' ? null : (INPUT_ROLE[ty] || (ty === 'search' ? 'searchbox' : 'textbox')); }
-      if (t === 'SELECT') return 'combobox';
-      if (t === 'TEXTAREA') return 'textbox';
-      if (/^H[1-6]$/.test(t)) return 'heading';
-      if (t === 'IMG') return el.alt ? 'img' : null;
-      if (t === 'DIALOG') return 'dialog';
-      if (el.isContentEditable && (!el.parentElement || !el.parentElement.isContentEditable)) return 'textbox';
-      if (el.hasAttribute('onclick') || (el.hasAttribute('tabindex') && el.getAttribute('tabindex') !== '-1')) return 'clickable';
-      return null;
-    }
-    var ACTIVE = { link: 1, button: 1, textbox: 1, searchbox: 1, checkbox: 1, radio: 1, slider: 1, combobox: 1, clickable: 1, tab: 1, menuitem: 1, option: 1, switch: 1, menuitemcheckbox: 1, menuitemradio: 1, spinbutton: 1, treeitem: 1, listbox: 1, file: 1 };
-    function name(el) {
-      var l = el.getAttribute('aria-label');
-      if (l) return clean(l, 100);
-      var by = el.getAttribute('aria-labelledby');
-      if (by) { var t = by.split(' ').map(function (i) { var n = el.ownerDocument.getElementById(i); return n ? n.innerText : ''; }).join(' '); if (t.trim()) return clean(t, 100); }
-      if (el.labels && el.labels.length) return clean(Array.prototype.map.call(el.labels, function (x) { return x.innerText; }).join(' '), 100);
-      if (el.tagName === 'IMG') return clean(el.alt, 100);
-      if (el.tagName === 'INPUT' && /^(submit|button|reset)$/i.test(el.type)) return clean(el.value, 100);
-      var text = clean(el.innerText || el.textContent, 100);
-      if (text) return text;
-      var img = el.querySelector && el.querySelector('img[alt]');
-      return clean(el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('name') || (img ? img.alt : ''), 100);
-    }
-    function place(r) {
-      var inView = r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth;
-      return inView ? ' @' + Math.round(r.left + r.width / 2) + ',' + Math.round(r.top + r.height / 2) : ' (offscreen)';
-    }
-    function line(el, r, rl) {
-      var s = '[' + refOf(el) + '] ' + rl;
-      if (rl === 'heading') s += ' h' + el.tagName.slice(1);
-      var n = name(el);
-      if (n) s += ' "' + n.replace(/"/g, '\\"') + '"';
-      if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') {
-        var ty = el.type;
-        if (ty === 'password') s += el.value ? ' value=•••' : '';
-        else if (ty === 'checkbox' || ty === 'radio') s += el.checked ? ' checked' : '';
-        else if (ty === 'file') s += el.files && el.files.length ? ' files=' + Array.prototype.map.call(el.files, function (f) { return f.name; }).join(',') : '';
-        else if (el.tagName === 'SELECT') s += ' value="' + clean(el.options[el.selectedIndex] ? el.options[el.selectedIndex].text : '', 60) + '"';
-        else if (el.value && clean(el.value, 100) !== n) s += ' value="' + clean(el.value, 80) + '"';
-        if (el.placeholder && n !== clean(el.placeholder, 100)) s += ' placeholder="' + clean(el.placeholder, 60) + '"';
-        if (ty && el.tagName === 'INPUT' && ['text', 'checkbox', 'radio', 'file'].indexOf(ty) < 0) s += ' type=' + ty;
-        if (el.required) s += ' required';
-        if (el.validity && !el.validity.valid && (el.value || el.checked)) s += ' invalid';
-      }
-      if (el.getAttribute('aria-expanded')) s += ' expanded=' + el.getAttribute('aria-expanded');
-      if (el.getAttribute('aria-selected') === 'true' || el.getAttribute('aria-current')) s += ' current';
-      if (el.getAttribute('aria-invalid') === 'true') s += ' invalid';
-      if (el.disabled || el.getAttribute('aria-disabled') === 'true') s += ' disabled';
-      if (el.ownerDocument.activeElement === el) s += ' focused';
-      if (rl === 'link') { var h = el.getAttribute('href') || ''; if (h && h.indexOf('javascript:') !== 0) s += ' → ' + clean(h, 80); }
-      if (win(el) !== window) s += ' (in a frame)';
-      return s + place(r);
-    }
-    function hiddenFile(el, r) {
-      return line(el, r, 'file').replace(/ @-?\d+,-?\d+$| \(offscreen\)$/, '') + ' (hidden: upload_file and upload_image still put files in it)';
-    }
-    // Every element under root, into shadow roots and frames from the same
-    // site; each() returning false skips what is under that element.
-    function walk(root, each) {
-      var stack = [root];
-      while (stack.length) {
-        var node = stack.pop();
-        if (node !== root && each(node) === false) continue;
-        if (node.tagName === 'IFRAME' || node.tagName === 'FRAME') {
-          var d = frameDoc(node);
-          if (d) stack.push(d.documentElement);
-          continue;
+        function byRef(ref) {
+          var w = S.byId.get(String(ref).replace(/^\[|\]$/g, ''));
+          var el = w && w.deref();
+          if (!el || !el.isConnected) throw new Error('ref ' + ref + ' is gone — read the page again');
+          return el;
         }
-        var kids = node.children;
-        if (kids) for (var j = kids.length - 1; j >= 0; j--) stack.push(kids[j]);
-        if (node.shadowRoot) for (var i = node.shadowRoot.children.length - 1; i >= 0; i--) stack.push(node.shadowRoot.children[i]);
-      }
-    }
-    function header() {
-      return document.title + ' — ' + location.href + '\nviewport ' + innerWidth + '×' + innerHeight + ', scrolled ' + Math.round(scrollY) + ' of ' + Math.max(0, document.documentElement.scrollHeight - innerHeight);
-    }
-    var SKIP = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1, SVG: 1, svg: 1, HEAD: 1 };
+        function target(args) {
+          if (args.ref) return byRef(args.ref);
+          if (args.selector) {
+            var el = document.querySelector(args.selector);
+            if (!el) throw new Error('nothing matches ' + args.selector);
+            return el;
+          }
+          throw new Error('needs a ref or a selector');
+        }
+        function clean(s, n) { s = (s || '').replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n - 1) + '…' : s; }
+        function win(el) { return (el.ownerDocument && el.ownerDocument.defaultView) || window; }
+        function frameDoc(f) { try { var d = f.contentDocument; return d && d.documentElement ? d : null; } catch (e) { return null; } }
+        // Detects any cross-origin, opaque/sandboxed, non-http(s), nested, or
+        // unattached child frame so Swift can skip `_frames:` IPC when none exist.
+        function hasCrossOriginFrames(w, d, depth) {
+          if (depth > 8) return true;
+          try {
+            if (w.length > 0) {
+              for (var i = 0; i < w.length; i++) {
+                try {
+                  var cw = w[i];
+                  var cd = cw.document;
+                  if (!cd || !cd.documentElement) return true;
+                  if (!cw.origin || cw.origin === 'null' || cw.origin !== w.origin) return true;
+                  var p = cw.location && cw.location.protocol;
+                  if (p !== 'http:' && p !== 'https:') return true;
+                  if (hasCrossOriginFrames(cw, cd, depth + 1)) return true;
+                } catch (e) {
+                  return true;
+                }
+              }
+              return false;
+            }
+            return !!(d && d.querySelector && d.querySelector('iframe,frame'));
+          } catch (e) {
+            return true;
+          }
+        }
+        // Where an element of a frame from the same site is on the top page.
+        function box(el) {
+          var r = el.getBoundingClientRect(), x = 0, y = 0, w = win(el);
+          try {
+            while (w && w !== window && w.frameElement) {
+              var f = w.frameElement, fr = f.getBoundingClientRect();
+              x += fr.left + f.clientLeft; y += fr.top + f.clientTop;
+              w = win(f);
+            }
+          } catch (e) {}
+          return { left: r.left + x, top: r.top + y, right: r.right + x, bottom: r.bottom + y, width: r.width, height: r.height };
+        }
+        function visible(el, r) {
+          if (!r.width && !r.height) return false;
+          var st = win(el).getComputedStyle(el);
+          return st.visibility !== 'hidden' && st.display !== 'none' && st.opacity !== '0';
+        }
+        // What is under a point of the top page, through frames from the same site.
+        function hitAt(x, y) {
+          var h = document.elementFromPoint(x, y), ox = 0, oy = 0;
+          while (h && (h.tagName === 'IFRAME' || h.tagName === 'FRAME')) {
+            var d = frameDoc(h);
+            if (!d) break;
+            var r = h.getBoundingClientRect();
+            ox += r.left + h.clientLeft; oy += r.top + h.clientTop;
+            var inner = d.elementFromPoint(x - ox, y - oy);
+            if (!inner) break;
+            h = inner;
+          }
+          return h;
+        }
+        function deepActive() {
+          var a = document.activeElement;
+          while (a && (a.tagName === 'IFRAME' || a.tagName === 'FRAME')) { var d = frameDoc(a); if (!d) break; a = d.activeElement; }
+          return a;
+        }
+        function selectOf(el) { return el ? (el.tagName === 'SELECT' ? el : (el.closest && el.closest('select'))) : null; }
+        function draggableOf(el) {
+          for (var n = el; n && n.nodeType === 1; n = n.parentElement) {
+            var d = n.getAttribute('draggable');
+            if (d === 'true') return n;
+            if (d === 'false') return null;
+            if ((n.tagName === 'A' && n.hasAttribute('href')) || n.tagName === 'IMG') return n;
+          }
+          return null;
+        }
+        var INPUT_ROLE = { checkbox: 'checkbox', radio: 'radio', range: 'slider', button: 'button', submit: 'button', reset: 'button', image: 'button', file: 'file', color: 'button' };
+        function role(el) {
+          var r = el.getAttribute('role');
+          if (r) return r.split(' ')[0];
+          var t = el.tagName;
+          if (t === 'A') return el.hasAttribute('href') ? 'link' : null;
+          if (t === 'BUTTON' || t === 'SUMMARY') return 'button';
+          if (t === 'INPUT') { var ty = (el.type || 'text').toLowerCase(); return ty === 'hidden' ? null : (INPUT_ROLE[ty] || (ty === 'search' ? 'searchbox' : 'textbox')); }
+          if (t === 'SELECT') return 'combobox';
+          if (t === 'TEXTAREA') return 'textbox';
+          if (/^H[1-6]$/.test(t)) return 'heading';
+          if (t === 'IMG') return el.alt ? 'img' : null;
+          if (t === 'DIALOG') return 'dialog';
+          if (el.isContentEditable && (!el.parentElement || !el.parentElement.isContentEditable)) return 'textbox';
+          if (el.hasAttribute('onclick') || (el.hasAttribute('tabindex') && el.getAttribute('tabindex') !== '-1')) return 'clickable';
+          return null;
+        }
+        var ACTIVE = { link: 1, button: 1, textbox: 1, searchbox: 1, checkbox: 1, radio: 1, slider: 1, combobox: 1, clickable: 1, tab: 1, menuitem: 1, option: 1, switch: 1, menuitemcheckbox: 1, menuitemradio: 1, spinbutton: 1, treeitem: 1, listbox: 1, file: 1 };
+        function name(el) {
+          var l = el.getAttribute('aria-label');
+          if (l) return clean(l, 100);
+          var by = el.getAttribute('aria-labelledby');
+          if (by) { var t = by.split(' ').map(function (i) { var n = el.ownerDocument.getElementById(i); return n ? n.innerText : ''; }).join(' '); if (t.trim()) return clean(t, 100); }
+          if (el.labels && el.labels.length) return clean(Array.prototype.map.call(el.labels, function (x) { return x.innerText; }).join(' '), 100);
+          if (el.tagName === 'IMG') return clean(el.alt, 100);
+          if (el.tagName === 'INPUT' && /^(submit|button|reset)$/i.test(el.type)) return clean(el.value, 100);
+          var text = clean(el.innerText || el.textContent, 100);
+          if (text) return text;
+          var img = el.querySelector && el.querySelector('img[alt]');
+          return clean(el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('name') || (img ? img.alt : ''), 100);
+        }
+        function place(r) {
+          var inView = r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth;
+          return inView ? ' @' + Math.round(r.left + r.width / 2) + ',' + Math.round(r.top + r.height / 2) : ' (offscreen)';
+        }
+        function line(el, r, rl) {
+          var s = '[' + refOf(el) + '] ' + rl;
+          if (rl === 'heading') s += ' h' + el.tagName.slice(1);
+          var n = name(el);
+          if (n) s += ' "' + n.replace(/"/g, '\\"') + '"';
+          if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') {
+            var ty = el.type;
+            if (ty === 'password') s += el.value ? ' value=•••' : '';
+            else if (ty === 'checkbox' || ty === 'radio') s += el.checked ? ' checked' : '';
+            else if (ty === 'file') s += el.files && el.files.length ? ' files=' + Array.prototype.map.call(el.files, function (f) { return f.name; }).join(',') : '';
+            else if (el.tagName === 'SELECT') s += ' value="' + clean(el.options[el.selectedIndex] ? el.options[el.selectedIndex].text : '', 60) + '"';
+            else if (el.value && clean(el.value, 100) !== n) s += ' value="' + clean(el.value, 80) + '"';
+            if (el.placeholder && n !== clean(el.placeholder, 100)) s += ' placeholder="' + clean(el.placeholder, 60) + '"';
+            if (ty && el.tagName === 'INPUT' && ['text', 'checkbox', 'radio', 'file'].indexOf(ty) < 0) s += ' type=' + ty;
+            if (el.required) s += ' required';
+            if (el.validity && !el.validity.valid && (el.value || el.checked)) s += ' invalid';
+          }
+          if (el.getAttribute('aria-expanded')) s += ' expanded=' + el.getAttribute('aria-expanded');
+          if (el.getAttribute('aria-selected') === 'true' || el.getAttribute('aria-current')) s += ' current';
+          if (el.getAttribute('aria-invalid') === 'true') s += ' invalid';
+          if (el.disabled || el.getAttribute('aria-disabled') === 'true') s += ' disabled';
+          if (el.ownerDocument.activeElement === el) s += ' focused';
+          if (rl === 'link') { var h = el.getAttribute('href') || ''; if (h && h.indexOf('javascript:') !== 0) s += ' → ' + clean(h, 80); }
+          if (win(el) !== window) s += ' (in a frame)';
+          return s + place(r);
+        }
+        function hiddenFile(el, r) {
+          return line(el, r, 'file').replace(/ @-?\d+,-?\d+$| \(offscreen\)$/, '') + ' (hidden: upload_file and upload_image still put files in it)';
+        }
+        // Every element under root, into shadow roots and frames from the same
+        // site; each() returning false skips what is under that element.
+        function walk(root, each, includeRoot) {
+          if (!root) return;
+          var stack = [root];
+          while (stack.length) {
+            var node = stack.pop();
+            if ((includeRoot || node !== root) && each(node) === false) continue;
+            if (node.tagName === 'IFRAME' || node.tagName === 'FRAME') {
+              var d = frameDoc(node);
+              if (d) stack.push(d.documentElement);
+              continue;
+            }
+            var kids = node.children;
+            if (kids) for (var j = kids.length - 1; j >= 0; j--) stack.push(kids[j]);
+            if (node.shadowRoot) for (var i = node.shadowRoot.children.length - 1; i >= 0; i--) stack.push(node.shadowRoot.children[i]);
+          }
+        }
+        function header() {
+          return document.title + ' — ' + location.href + '\nviewport ' + innerWidth + '×' + innerHeight + ', scrolled ' + Math.round(scrollY) + ' of ' + Math.max(0, document.documentElement.scrollHeight - innerHeight);
+        }
+        var SKIP = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1, SVG: 1, svg: 1, HEAD: 1 };
 
-    var verb = args.verb;
-    if (verb === 'a.read') {
-      var all = args.filter === 'all';
-      var max = args.max || (all ? 600 : 400);
-      var root = args.ref ? byRef(args.ref) : document.documentElement;
-      var out = [], count = 0, cut = false;
-      walk(root, function (el) {
-        var t = el.tagName;
-        if (SKIP[t]) return false;
-        if (el.getAttribute('aria-hidden') === 'true') return false;
-        if (t === 'IFRAME' || t === 'FRAME') {
-          var fr = box(el);
-          if (!visible(el, fr)) return false;
-          if (frameDoc(el)) return;
-          if (count >= max) { cut = true; return false; }
-          out.push('[' + refOf(el) + '] frame from another site ' + clean(el.src, 80) + ' — read on its own, below' + place(fr));
-          count++;
-          return false;
+        function run(op, args) {
+          if (S.byId.size > 5000) S.byId.forEach(function (w, id) { if (!w.deref()) S.byId.delete(id); });
+          var verb = op || args.verb;
+          if (verb === 'a.read') {
+            var all = args.filter === 'all';
+            var max = args.max || (all ? 600 : 400);
+            var root, includeRoot = false;
+            if (args.ref) {
+              root = byRef(args.ref);
+            } else if (args.selector) {
+              try {
+                root = document.querySelector(args.selector);
+              } catch (e) {
+                return { error: 'invalid selector: ' + args.selector };
+              }
+              if (!root) return { error: 'no element matches selector: ' + args.selector };
+              includeRoot = root !== document.documentElement;
+            } else {
+              root = document.documentElement;
+            }
+            var out = [], count = 0, cut = false;
+            walk(root, function (el) {
+              var t = el.tagName;
+              if (SKIP[t]) return false;
+              if (el.getAttribute('aria-hidden') === 'true') return false;
+              if (t === 'IFRAME' || t === 'FRAME') {
+                var fr = box(el);
+                if (!visible(el, fr)) return false;
+                if (frameDoc(el)) return;
+                if (count >= max) { cut = true; return false; }
+                out.push('[' + refOf(el) + '] frame from another site ' + clean(el.src, 80) + ' — read on its own, below' + place(fr));
+                count++;
+                return false;
+              }
+              var rl = role(el);
+              if (!rl) return;
+              if (!all && !ACTIVE[rl] && rl !== 'heading' && rl !== 'dialog' && rl !== 'alert') return;
+              var r = box(el);
+              if (!visible(el, r)) return false;
+              if (count >= max) { cut = true; return false; }
+              out.push(line(el, r, rl));
+              count++;
+              if (rl === 'link' || rl === 'button') return false;
+            }, includeRoot);
+            // A file field is often hidden behind a button of the page's own, and
+            // it is still where files go (upload_file, upload_image) — listed as
+            // Claude in Chrome lists it, hidden or not.
+            var files = root.querySelectorAll ? Array.prototype.slice.call(root.querySelectorAll('input[type=file]')) : [];
+            if (includeRoot && root.matches && root.matches('input[type=file]')) files.unshift(root);
+            files.forEach(function (el) {
+              var r = box(el);
+              if (visible(el, r)) return;
+              if (count >= max) { cut = true; return; }
+              out.push(hiddenFile(el, r));
+              count++;
+            });
+            var text = header() + '\n' + out.join('\n');
+            if (cut) text += '\n… more than ' + max + ' — read a part with ref, or use find';
+            var hasFrames = !args.ref && !args.selector && window === window.top && hasCrossOriginFrames(window, document, 0);
+            return { page: text, count: count, hasFrames: hasFrames };
+          }
+          if (verb === 'a.find') {
+            var q = String(args.query || '').toLowerCase().split(/\s+/).filter(Boolean);
+            if (!q.length) throw new Error('find needs a query');
+            var hits = [];
+            walk(document.documentElement, function (el) {
+              var t = el.tagName;
+              if (SKIP[t]) return false;
+              var rl = role(el);
+              var own = rl ? (name(el) + ' ' + (el.getAttribute('placeholder') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + rl + ' ' + (el.id || '') + ' ' + (el.getAttribute('name') || '')) : '';
+              if (!own) {
+                var direct = Array.prototype.filter.call(el.childNodes, function (n) { return n.nodeType === 3; }).map(function (n) { return n.textContent; }).join(' ').trim();
+                if (!direct) return;
+                own = direct;
+                rl = 'text';
+              }
+              var low = own.toLowerCase();
+              var score = q.reduce(function (s, w) { return s + (low.indexOf(w) >= 0 ? 1 : 0); }, 0);
+              if (!score) return;
+              var r = box(el);
+              var shown = visible(el, r);
+              if (!shown && rl !== 'file') return;
+              hits.push({ score: score + (ACTIVE[rl] ? 0.5 : 0), line: !shown ? hiddenFile(el, r) : rl === 'text' ? '[' + refOf(el) + '] text "' + clean(own, 120) + '"' + place(r) : line(el, r, rl) });
+            });
+            hits.sort(function (a, b) { return b.score - a.score; });
+            var hasFrames = window === window.top && hasCrossOriginFrames(window, document, 0);
+            return { found: hits.slice(0, args.max || 20).map(function (h) { return h.line; }), total: hits.length, hasFrames: hasFrames };
+          }
+          if (verb === 'a.text') {
+            var node = args.ref ? byRef(args.ref) : (document.querySelector('article, main, [role=main]') || document.body);
+            var txt = (node && node.innerText) || '';
+            var limit = args.max || 60000;
+            return { title: document.title, url: location.href, text: txt.length > limit ? txt.slice(0, limit) : txt, truncated: txt.length > limit };
+          }
+          if (verb === 'a.active') {
+            var a = deepActive();
+            var sel = selectOf(a);
+            return { select: !!sel, ref: sel ? refOf(sel) : (a && a !== document.body ? refOf(a) : null) };
+          }
+          if (verb === 'a.point' || verb === 'a.focus' || verb === 'a.at' || verb === 'a.rect') {
+            var el = null, x, y;
+            if (verb === 'a.at') {
+              x = Number(args.x); y = Number(args.y);
+              if (!(x >= 0 && y >= 0 && x <= innerWidth && y <= innerHeight)) throw new Error('(' + x + ', ' + y + ') is outside the page\'s ' + innerWidth + '×' + innerHeight + ' — scroll first');
+            } else {
+              el = target(args);
+              el.scrollIntoView({ block: verb === 'a.rect' ? 'nearest' : 'center', inline: 'nearest', behavior: 'instant' });
+              if (verb === 'a.focus') { el.focus(); return { ok: true }; }
+              var r = box(el);
+              if (!r.width && !r.height) throw new Error((args.ref || args.selector) + ' has no size — hidden?');
+              if (verb === 'a.rect') return { x: r.left, y: r.top, width: r.width, height: r.height };
+              x = r.left + r.width / 2; y = r.top + r.height / 2;
+            }
+            var hit = hitAt(x, y), note = null;
+            if (el && hit && hit !== el && !el.contains(hit) && !hit.contains(el)) {
+              note = 'covered by ' + hit.tagName.toLowerCase() + (hit.id ? '#' + hit.id : '') + ' "' + clean(hit.innerText, 40) + '" — clicked there anyway';
+            }
+            var at = el || hit;
+            var sel = selectOf(at);
+            var drag = at ? draggableOf(at) : null;
+            var out = { x: x, y: y, note: note, draggable: !!drag, tag: at ? at.tagName.toLowerCase() : null };
+            if (sel) { out.select = Array.prototype.map.call(sel.options, function (o) { return clean(o.text, 40); }).slice(0, 40); out.selectRef = refOf(sel); }
+            return out;
+          }
+          if (verb === 'a.dnd') {
+            // A drag the HTML way, told to the page: dragstart on what is dragged,
+            // dragenter, dragover and drop on what is under the end, dragend.
+            var from = hitAt(Number(args.x), Number(args.y)), onto = hitAt(Number(args.toX), Number(args.toY));
+            if (!from || !onto) throw new Error('nothing there to drag or drop on');
+            var source = draggableOf(from) || from;
+            var dt = new DataTransfer();
+            function fire(el, type, px, py) {
+              var ev = new DragEvent(type, { bubbles: true, cancelable: true, clientX: px, clientY: py, dataTransfer: dt });
+              return el.dispatchEvent(ev);
+            }
+            fire(source, 'dragstart', args.x, args.y);
+            fire(onto, 'dragenter', args.toX, args.toY);
+            var over = fire(onto, 'dragover', args.toX, args.toY);
+            var dropped = !over;
+            if (dropped) fire(onto, 'drop', args.toX, args.toY);
+            fire(source, 'dragend', args.toX, args.toY);
+            return { ok: true, dropped: dropped, note: dropped ? null : 'the target did not take the drop (no dragover handler called preventDefault)' };
+          }
+          if (verb === 'a.fill') {
+            var el = target(args);
+            el.scrollIntoView({ block: 'center', behavior: 'instant' });
+            el.focus();
+            var v = args.value;
+            if (el.tagName === 'SELECT') {
+              var want = [].concat(v).map(String);
+              var found = 0;
+              Array.prototype.forEach.call(el.options, function (o) {
+                var hit = want.indexOf(o.value) >= 0 || want.indexOf(o.text.trim()) >= 0;
+                if (el.multiple) o.selected = hit; else if (hit && !found) el.value = o.value;
+                if (hit) found++;
+              });
+              if (!found) throw new Error('no option ' + v + ' — there are: ' + Array.prototype.map.call(el.options, function (o) { return o.text.trim(); }).slice(0, 30).join(' | '));
+            } else if (el.type === 'checkbox' || el.type === 'radio') {
+              var on = v === true || v === 'true' || v === 'on' || v === 1;
+              if (el.checked !== on) el.click();
+              return { ok: true, checked: el.checked };
+            } else if (el.type === 'file') {
+              throw new Error('a file field: use upload');
+            } else if (el.isContentEditable) {
+              el.textContent = String(v);
+              el.dispatchEvent(new InputEvent('input', { bubbles: true, data: String(v), inputType: 'insertText' }));
+              return { ok: true };
+            } else {
+              var proto = el.tagName === 'TEXTAREA' ? win(el).HTMLTextAreaElement.prototype : win(el).HTMLInputElement.prototype;
+              var d = Object.getOwnPropertyDescriptor(proto, 'value');
+              if (d && d.set) d.set.call(el, String(v)); else el.value = String(v);
+              el.dispatchEvent(new Event('input', { bubbles: true }));
+            }
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+            return { ok: true };
+          }
+          if (verb === 'a.upload') {
+            // Files into a file field, or dropped on a drop zone, as the page would
+            // get them from the chooser or from a drag.
+            var at = !args.ref && !args.selector && args.x != null && args.y != null;
+            var el = at ? hitAt(Number(args.x), Number(args.y)) : target(args);
+            if (!el) throw new Error('nothing at that point');
+            var input = el.tagName === 'INPUT' && el.type === 'file' ? el : (el.querySelector && el.querySelector('input[type=file]'));
+            var dt = new DataTransfer();
+            (args.files || []).forEach(function (f) {
+              var bin = atob(f.data), bytes = new Uint8Array(bin.length);
+              for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+              dt.items.add(new File([bytes], f.name, { type: f.type || '', lastModified: Date.now() }));
+            });
+            if (!dt.files.length) throw new Error('upload needs files');
+            if (input) {
+              input.files = dt.files;
+              input.dispatchEvent(new Event('input', { bubbles: true }));
+              input.dispatchEvent(new Event('change', { bubbles: true }));
+              return { ok: true, files: input.files.length, into: 'field' };
+            }
+            var r = box(el), px = at ? Number(args.x) : r.left + r.width / 2, py = at ? Number(args.y) : r.top + r.height / 2;
+            ['dragenter', 'dragover', 'drop'].forEach(function (type) {
+              el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, clientX: px, clientY: py, dataTransfer: dt }));
+            });
+            return { ok: true, files: dt.files.length, into: 'drop' };
+          }
+          if (verb === 'a.scroll') {
+            var dx = Number(args.dx || 0), dy = Number(args.dy || 0);
+            function scroller(n) {
+              while (n && n !== document.body && n !== document.documentElement) {
+                var st = win(n).getComputedStyle(n);
+                if ((n.scrollHeight > n.clientHeight + 1 && /(auto|scroll|overlay)/.test(st.overflowY)) || (n.scrollWidth > n.clientWidth + 1 && /(auto|scroll|overlay)/.test(st.overflowX))) return n;
+                n = n.parentElement || (win(n).frameElement);
+              }
+              return null;
+            }
+            var at = args.ref || args.selector ? target(args) : (args.x != null && args.y != null ? hitAt(Number(args.x), Number(args.y)) : null);
+            if (at && !dx && !dy) { at.scrollIntoView({ block: 'center', behavior: 'instant' }); return { ok: true, scrolled: 'into view' }; }
+            var s = at ? scroller(at) : null;
+            (s || (at ? win(at) : window)).scrollBy({ left: dx, top: dy, behavior: 'instant' });
+            return s ? { ok: true, scrolled: 'inside ' + s.tagName.toLowerCase(), top: Math.round(s.scrollTop), of: s.scrollHeight - s.clientHeight }
+                     : { ok: true, scrollY: Math.round(scrollY), of: Math.max(0, document.documentElement.scrollHeight - innerHeight) };
+          }
+          throw new Error('unknown verb ' + verb);
         }
-        var rl = role(el);
-        if (!rl) return;
-        if (!all && !ACTIVE[rl] && rl !== 'heading' && rl !== 'dialog' && rl !== 'alert') return;
-        var r = box(el);
-        if (!visible(el, r)) return false;
-        if (count >= max) { cut = true; return false; }
-        out.push(line(el, r, rl));
-        count++;
-        if (rl === 'link' || rl === 'button') return false;
-      });
-      // A file field is often hidden behind a button of the page's own, and
-      // it is still where files go (upload_file, upload_image) — listed as
-      // Claude in Chrome lists it, hidden or not.
-      Array.prototype.forEach.call(root.querySelectorAll ? root.querySelectorAll('input[type=file]') : [], function (el) {
-        var r = box(el);
-        if (visible(el, r)) return;
-        if (count >= max) { cut = true; return; }
-        out.push(hiddenFile(el, r));
-        count++;
-      });
-      var text = header() + '\n' + out.join('\n');
-      if (cut) text += '\n… more than ' + max + ' — read a part with ref, or use find';
-      return { page: text, count: count };
+
+        return { v: 1, run: run };
+      })();
     }
-    if (verb === 'a.find') {
-      var q = String(args.query || '').toLowerCase().split(/\s+/).filter(Boolean);
-      if (!q.length) throw new Error('find needs a query');
-      var hits = [];
-      walk(document.documentElement, function (el) {
-        var t = el.tagName;
-        if (SKIP[t]) return false;
-        var rl = role(el);
-        var own = rl ? (name(el) + ' ' + (el.getAttribute('placeholder') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + rl + ' ' + (el.id || '') + ' ' + (el.getAttribute('name') || '')) : '';
-        if (!own) {
-          var direct = Array.prototype.filter.call(el.childNodes, function (n) { return n.nodeType === 3; }).map(function (n) { return n.textContent; }).join(' ').trim();
-          if (!direct) return;
-          own = direct;
-          rl = 'text';
-        }
-        var low = own.toLowerCase();
-        var score = q.reduce(function (s, w) { return s + (low.indexOf(w) >= 0 ? 1 : 0); }, 0);
-        if (!score) return;
-        var r = box(el);
-        var shown = visible(el, r);
-        if (!shown && rl !== 'file') return;
-        hits.push({ score: score + (ACTIVE[rl] ? 0.5 : 0), line: !shown ? hiddenFile(el, r) : rl === 'text' ? '[' + refOf(el) + '] text "' + clean(own, 120) + '"' + place(r) : line(el, r, rl) });
-      });
-      hits.sort(function (a, b) { return b.score - a.score; });
-      return { found: hits.slice(0, args.max || 20).map(function (h) { return h.line; }), total: hits.length };
-    }
-    if (verb === 'a.text') {
-      var node = args.ref ? byRef(args.ref) : (document.querySelector('article, main, [role=main]') || document.body);
-      var txt = (node && node.innerText) || '';
-      var limit = args.max || 60000;
-      return { title: document.title, url: location.href, text: txt.length > limit ? txt.slice(0, limit) : txt, truncated: txt.length > limit };
-    }
-    if (verb === 'a.active') {
-      var a = deepActive();
-      var sel = selectOf(a);
-      return { select: !!sel, ref: sel ? refOf(sel) : (a && a !== document.body ? refOf(a) : null) };
-    }
-    if (verb === 'a.point' || verb === 'a.focus' || verb === 'a.at' || verb === 'a.rect') {
-      var el = null, x, y;
-      if (verb === 'a.at') {
-        x = Number(args.x); y = Number(args.y);
-        if (!(x >= 0 && y >= 0 && x <= innerWidth && y <= innerHeight)) throw new Error('(' + x + ', ' + y + ') is outside the page\'s ' + innerWidth + '×' + innerHeight + ' — scroll first');
-      } else {
-        el = target();
-        el.scrollIntoView({ block: verb === 'a.rect' ? 'nearest' : 'center', inline: 'nearest', behavior: 'instant' });
-        if (verb === 'a.focus') { el.focus(); return { ok: true }; }
-        var r = box(el);
-        if (!r.width && !r.height) throw new Error((args.ref || args.selector) + ' has no size — hidden?');
-        if (verb === 'a.rect') return { x: r.left, y: r.top, width: r.width, height: r.height };
-        x = r.left + r.width / 2; y = r.top + r.height / 2;
-      }
-      var hit = hitAt(x, y), note = null;
-      if (el && hit && hit !== el && !el.contains(hit) && !hit.contains(el)) {
-        note = 'covered by ' + hit.tagName.toLowerCase() + (hit.id ? '#' + hit.id : '') + ' "' + clean(hit.innerText, 40) + '" — clicked there anyway';
-      }
-      var at = el || hit;
-      var sel = selectOf(at);
-      var drag = at ? draggableOf(at) : null;
-      var out = { x: x, y: y, note: note, draggable: !!drag, tag: at ? at.tagName.toLowerCase() : null };
-      if (sel) { out.select = Array.prototype.map.call(sel.options, function (o) { return clean(o.text, 40); }).slice(0, 40); out.selectRef = refOf(sel); }
-      return out;
-    }
-    if (verb === 'a.dnd') {
-      // A drag the HTML way, told to the page: dragstart on what is dragged,
-      // dragenter, dragover and drop on what is under the end, dragend.
-      var from = hitAt(Number(args.x), Number(args.y)), onto = hitAt(Number(args.toX), Number(args.toY));
-      if (!from || !onto) throw new Error('nothing there to drag or drop on');
-      var source = draggableOf(from) || from;
-      var dt = new DataTransfer();
-      function fire(el, type, px, py) {
-        var ev = new DragEvent(type, { bubbles: true, cancelable: true, clientX: px, clientY: py, dataTransfer: dt });
-        return el.dispatchEvent(ev);
-      }
-      fire(source, 'dragstart', args.x, args.y);
-      fire(onto, 'dragenter', args.toX, args.toY);
-      var over = fire(onto, 'dragover', args.toX, args.toY);
-      var dropped = !over;
-      if (dropped) fire(onto, 'drop', args.toX, args.toY);
-      fire(source, 'dragend', args.toX, args.toY);
-      return { ok: true, dropped: dropped, note: dropped ? null : 'the target did not take the drop (no dragover handler called preventDefault)' };
-    }
-    if (verb === 'a.fill') {
-      var el = target();
-      el.scrollIntoView({ block: 'center', behavior: 'instant' });
-      el.focus();
-      var v = args.value;
-      if (el.tagName === 'SELECT') {
-        var want = [].concat(v).map(String);
-        var found = 0;
-        Array.prototype.forEach.call(el.options, function (o) {
-          var hit = want.indexOf(o.value) >= 0 || want.indexOf(o.text.trim()) >= 0;
-          if (el.multiple) o.selected = hit; else if (hit && !found) el.value = o.value;
-          if (hit) found++;
-        });
-        if (!found) throw new Error('no option ' + v + ' — there are: ' + Array.prototype.map.call(el.options, function (o) { return o.text.trim(); }).slice(0, 30).join(' | '));
-      } else if (el.type === 'checkbox' || el.type === 'radio') {
-        var on = v === true || v === 'true' || v === 'on' || v === 1;
-        if (el.checked !== on) el.click();
-        return { ok: true, checked: el.checked };
-      } else if (el.type === 'file') {
-        throw new Error('a file field: use upload');
-      } else if (el.isContentEditable) {
-        el.textContent = String(v);
-        el.dispatchEvent(new InputEvent('input', { bubbles: true, data: String(v), inputType: 'insertText' }));
-        return { ok: true };
-      } else {
-        var proto = el.tagName === 'TEXTAREA' ? win(el).HTMLTextAreaElement.prototype : win(el).HTMLInputElement.prototype;
-        var d = Object.getOwnPropertyDescriptor(proto, 'value');
-        if (d && d.set) d.set.call(el, String(v)); else el.value = String(v);
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-      }
-      el.dispatchEvent(new Event('change', { bubbles: true }));
-      return { ok: true };
-    }
-    if (verb === 'a.upload') {
-      // Files into a file field, or dropped on a drop zone, as the page would
-      // get them from the chooser or from a drag.
-      var at = !args.ref && !args.selector && args.x != null && args.y != null;
-      var el = at ? hitAt(Number(args.x), Number(args.y)) : target();
-      if (!el) throw new Error('nothing at that point');
-      var input = el.tagName === 'INPUT' && el.type === 'file' ? el : (el.querySelector && el.querySelector('input[type=file]'));
-      var dt = new DataTransfer();
-      (args.files || []).forEach(function (f) {
-        var bin = atob(f.data), bytes = new Uint8Array(bin.length);
-        for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-        dt.items.add(new File([bytes], f.name, { type: f.type || '', lastModified: Date.now() }));
-      });
-      if (!dt.files.length) throw new Error('upload needs files');
-      if (input) {
-        input.files = dt.files;
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-        input.dispatchEvent(new Event('change', { bubbles: true }));
-        return { ok: true, files: input.files.length, into: 'field' };
-      }
-      var r = box(el), px = at ? Number(args.x) : r.left + r.width / 2, py = at ? Number(args.y) : r.top + r.height / 2;
-      ['dragenter', 'dragover', 'drop'].forEach(function (type) {
-        el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, clientX: px, clientY: py, dataTransfer: dt }));
-      });
-      return { ok: true, files: dt.files.length, into: 'drop' };
-    }
-    if (verb === 'a.scroll') {
-      var dx = Number(args.dx || 0), dy = Number(args.dy || 0);
-      function scroller(n) {
-        while (n && n !== document.body && n !== document.documentElement) {
-          var st = win(n).getComputedStyle(n);
-          if ((n.scrollHeight > n.clientHeight + 1 && /(auto|scroll|overlay)/.test(st.overflowY)) || (n.scrollWidth > n.clientWidth + 1 && /(auto|scroll|overlay)/.test(st.overflowX))) return n;
-          n = n.parentElement || (win(n).frameElement);
-        }
-        return null;
-      }
-      var at = args.ref || args.selector ? target() : (args.x != null && args.y != null ? hitAt(Number(args.x), Number(args.y)) : null);
-      if (at && !dx && !dy) { at.scrollIntoView({ block: 'center', behavior: 'instant' }); return { ok: true, scrolled: 'into view' }; }
-      var s = at ? scroller(at) : null;
-      (s || (at ? win(at) : window)).scrollBy({ left: dx, top: dy, behavior: 'instant' });
-      return s ? { ok: true, scrolled: 'inside ' + s.tagName.toLowerCase(), top: Math.round(s.scrollTop), of: s.scrollHeight - s.clientHeight }
-               : { ok: true, scrollY: Math.round(scrollY), of: Math.max(0, document.documentElement.scrollHeight - innerHeight) };
-    }
-    throw new Error('unknown verb ' + verb);
+    return window.__claude.run(op, args);
     """#
 }
 
 extension Agent {
+    /// Active engagement snapshot per tab so repeated calls skip redundant
+    /// occlusion notifications while still re-engaging if the view or window changes.
+    struct Engagement {
+        weak var web: WKWebView?
+        weak var window: NSWindow?
+    }
+
+    /// Cached bootstrap state for a frame in `Web.world` (weak web view prevents leaks).
+    struct WarmFrame {
+        weak var web: WKWebView?
+        let url: String
+    }
+
     /// When each tab Claude works in is left to rest (see Bench.engage).
     static var resting: [Tab.ID: DispatchWorkItem] = [:]
+    /// Currently engaged (unoccluded) web view & window per tab.
+    static var engaged: [Tab.ID: Engagement] = [:]
+    /// Main-frame `window.__claude` cache state per tab.
+    static var warmMain: [Tab.ID: WarmFrame] = [:]
+    /// Cross-origin subframe `window.__claude` cache state per tab & WebKit frame ID.
+    static var warmFar: [Tab.ID: [UInt64: WarmFrame]] = [:]
+
+    /// URL string stripped of `#fragment` (hash moves preserve `window.__claude`).
+    static func baseURL(_ url: URL?) -> String {
+        guard let s = url?.absoluteString, !s.isEmpty else { return "" }
+        return s.firstIndex(of: "#").map { String(s[..<$0]) } ?? s
+    }
+
+    /// True when two http(s) URLs match in scheme, host, effective port, path,
+    /// and query (differing at most by `#fragment`).
+    static func sameDocument(_ a: URL, _ b: URL) -> Bool {
+        guard let ca = URLComponents(url: a, resolvingAgainstBaseURL: true),
+              let cb = URLComponents(url: b, resolvingAgainstBaseURL: true) else { return false }
+        let schemeA = (ca.scheme ?? "").lowercased(), schemeB = (cb.scheme ?? "").lowercased()
+        guard schemeA == schemeB, schemeA == "http" || schemeA == "https" else { return false }
+        let hostA = (ca.host ?? "").lowercased(), hostB = (cb.host ?? "").lowercased()
+        guard hostA == hostB else { return false }
+        func effectivePort(_ c: URLComponents, scheme: String) -> Int {
+            c.port ?? (scheme == "https" ? 443 : 80)
+        }
+        guard effectivePort(ca, scheme: schemeA) == effectivePort(cb, scheme: schemeB) else { return false }
+        let pathA = ca.percentEncodedPath.isEmpty ? "/" : ca.percentEncodedPath
+        let pathB = cb.percentEncodedPath.isEmpty ? "/" : cb.percentEncodedPath
+        guard pathA == pathB else { return false }
+        return ca.percentEncodedQuery == cb.percentEncodedQuery
+    }
+
+    static func isWarm(tab: Tab, frame: WKFrameInfo?, web: WKWebView) -> Bool {
+        if let frame {
+            guard let fid = frameID(frame) else { return false }
+            let url = baseURL(frame.request.url)
+            guard !url.isEmpty, let entry = warmFar[tab.id]?[fid] else { return false }
+            return entry.web === web && entry.url == url
+        }
+        let url = baseURL(web.url)
+        guard !url.isEmpty, let entry = warmMain[tab.id] else { return false }
+        return entry.web === web && entry.url == url
+    }
+
+    static func markWarm(tab: Tab, frame: WKFrameInfo?, web: WKWebView) {
+        if let frame {
+            guard let fid = frameID(frame) else { return }
+            let url = baseURL(frame.request.url)
+            guard !url.isEmpty else { return }
+            warmFar[tab.id, default: [:]][fid] = WarmFrame(web: web, url: url)
+            return
+        }
+        let url = baseURL(web.url)
+        guard !url.isEmpty else { return }
+        warmMain[tab.id] = WarmFrame(web: web, url: url)
+    }
+
+    static func clearWarm(_ tabID: Tab.ID, frame: WKFrameInfo? = nil) {
+        if let frame, let fid = frameID(frame) {
+            warmFar[tabID]?.removeValue(forKey: fid)
+            return
+        }
+        warmMain[tabID] = nil
+        warmFar[tabID] = nil
+    }
 
     /// WebKit told to take the page for visible whenever its window is up,
     /// whatever covers the window — or to go by that again. It looks again
@@ -1912,7 +2384,7 @@ extension Agent {
         let done: @convention(block) (AnyObject?) -> Void = { root in
             MainActor.assumeIsolated {
                 var found: [(alias: String, info: WKFrameInfo)] = []
-                func origin(_ o: WKSecurityOrigin) -> String { "\(o.`protocol`)://\(o.host):\(o.port)" }
+                @MainActor func origin(_ o: WKSecurityOrigin) -> String { "\(o.`protocol`)://\(o.host):\(o.port)" }
                 @MainActor func walk(_ node: NSObject?, parent: String?) {
                     guard let info = kvc(node, "info") as? WKFrameInfo else { return }
                     let here = origin(info.securityOrigin)
@@ -1967,7 +2439,9 @@ extension Agent {
     static func afterMouse(_ web: WKWebView, _ then: @escaping () -> Void) {
         let wait = NSSelectorFromString("_doAfterProcessingAllPendingMouseEvents:")
         guard web.responds(to: wait) else { then(); return }
-        let done: @convention(block) () -> Void = { then() }
+        let done: @convention(block) () -> Void = {
+            MainActor.assumeIsolated { then() }
+        }
         web.perform(wait, with: done)
     }
 
@@ -1980,51 +2454,121 @@ extension Agent {
     }
 }
 
-// MARK: - a recording
+// MARK: - off-MainActor image & recording encoding
 
 extension Agent {
-    struct GIFFailure: LocalizedError {
+    /// Resize, composite onto white, JPEG-encode, and base64-encode a captured
+    /// `CGImage` off `@MainActor` using only CoreGraphics and ImageIO.
+    nonisolated static func encodeJPEG(_ image: CGImage, width: Int, height: Int, quality: Double) -> String? {
+        guard !Task.isCancelled, width > 0, height > 0 else { return nil }
+        guard let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ) else { return nil }
+        context.interpolationQuality = .high
+        let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+        context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        context.fill(bounds)
+        context.draw(image, in: bounds)
+        guard !Task.isCancelled, let rendered = context.makeImage() else { return nil }
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(data as CFMutableData, UTType.jpeg.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        let properties: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
+        CGImageDestinationAddImage(destination, rendered, properties as CFDictionary)
+        guard CGImageDestinationFinalize(destination), !Task.isCancelled else { return nil }
+        return (data as Data).base64EncodedString()
+    }
+
+    struct GIFFailure: LocalizedError, Sendable {
         let errorDescription: String?
     }
 
+    struct GIFFrame: Sendable {
+        let jpegBase64: String
+        let pageWidth: Double?
+        let click: [Double]?
+        let drag: [Double]?
+        let label: String?
+    }
+
+    struct GIFOptions: Sendable {
+        let showClickIndicators: Bool
+        let showDragPaths: Bool
+        let showActionLabels: Bool
+        let showProgressBar: Bool
+    }
+
+    /// Output paths currently being written asynchronously so concurrent `a.gif`
+    /// calls with the same filename never collide before the file hits disk.
+    static var pendingGIFPaths: Set<String> = []
+
     /// Frames — a JPEG each, with what was done: a label, a click, a drag —
     /// into one looping GIF, no wider than 960 points. Returns its size.
-    static func gif(_ frames: [[String: Any]], options: [String: Any], to file: URL) throws -> Int {
-        let flag = { (key: String) in options[key] as? Bool ?? true }
-        let pictures: [(CGImage, [String: Any])] = frames.compactMap { frame in
-            guard let text = frame["jpeg"] as? String, let data = Data(base64Encoded: text),
+    /// Runs entirely off `@MainActor` with CoreGraphics, ImageIO, and CoreText.
+    nonisolated static func encodeGIF(_ frames: [GIFFrame], options: GIFOptions, to file: URL) throws -> Int {
+        var pictures: [(CGImage, GIFFrame)] = []
+        pictures.reserveCapacity(frames.count)
+        for frame in frames {
+            if Task.isCancelled { throw CancellationError() }
+            guard let data = Data(base64Encoded: frame.jpegBase64),
                   let source = CGImageSourceCreateWithData(data as CFData, nil),
-                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
-            return (image, frame)
+                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { continue }
+            pictures.append((image, frame))
         }
-        guard let first = pictures.first?.0 else { throw GIFFailure(errorDescription: "no frame could be read") }
+        guard let first = pictures.first?.0, first.width > 0, first.height > 0 else {
+            throw GIFFailure(errorDescription: "no frame could be read")
+        }
         let fit = min(1, 960 / CGFloat(first.width))
-        let width = Int(CGFloat(first.width) * fit), height = Int(CGFloat(first.height) * fit)
+        let width = max(1, Int(CGFloat(first.width) * fit))
+        let height = max(1, Int(CGFloat(first.height) * fit))
         try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         guard let out = CGImageDestinationCreateWithURL(file as CFURL, UTType.gif.identifier as CFString, pictures.count, nil)
         else { throw GIFFailure(errorDescription: "no GIF writer") }
         CGImageDestinationSetProperties(out, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]] as CFDictionary)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let orange = CGColor(red: 0.96, green: 0.45, blue: 0.1, alpha: 1)
+        let orangeFill = orange.copy(alpha: 0.3) ?? orange
+        let dragRed = CGColor(red: 0.9, green: 0.15, blue: 0.15, alpha: 1)
+        let plateFill = CGColor(gray: 0, alpha: 0.78)
+        let labelWhite = CGColor(gray: 1, alpha: 1)
+        let labelFont = CTFontCreateUIFontForLanguage(.emphasizedSystem, 15, nil)
+            ?? CTFontCreateWithName("HelveticaNeue-Medium" as CFString, 15, nil)
+        let labelAttrs: [CFString: Any] = [
+            kCTFontAttributeName: labelFont,
+            kCTForegroundColorAttributeName: labelWhite,
+        ]
         for (index, (image, frame)) in pictures.enumerated() {
+            if Task.isCancelled {
+                try? FileManager.default.removeItem(at: file)
+                throw CancellationError()
+            }
             guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
-                                          space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+                                          space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
             else { continue }
             context.interpolationQuality = .high
             context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
             // The frame's own pixels to the page's: a frame may be smaller.
-            let across = CGFloat(width) / CGFloat(frame["pageWidth"] as? Double ?? Double(image.width))
+            let pageWidth = frame.pageWidth.flatMap { $0 > 0 ? $0 : nil } ?? Double(image.width)
+            let across = pageWidth > 0 ? CGFloat(width) / CGFloat(pageWidth) : 1
             let point = { (x: Double, y: Double) in CGPoint(x: CGFloat(x) * across, y: CGFloat(height) - CGFloat(y) * across) }
-            let orange = CGColor(red: 0.96, green: 0.45, blue: 0.1, alpha: 1)
-            if flag("showClickIndicators"), let click = frame["click"] as? [Double], click.count == 2 {
+            if options.showClickIndicators, let click = frame.click, click.count == 2 {
                 let at = point(click[0], click[1])
-                context.setFillColor(orange.copy(alpha: 0.3)!)
+                context.setFillColor(orangeFill)
                 context.fillEllipse(in: CGRect(x: at.x - 16, y: at.y - 16, width: 32, height: 32))
                 context.setStrokeColor(orange)
                 context.setLineWidth(3)
                 context.strokeEllipse(in: CGRect(x: at.x - 16, y: at.y - 16, width: 32, height: 32))
             }
-            if flag("showDragPaths"), let drag = frame["drag"] as? [Double], drag.count == 4 {
+            if options.showDragPaths, let drag = frame.drag, drag.count == 4 {
                 let from = point(drag[0], drag[1]), to = point(drag[2], drag[3])
-                context.setStrokeColor(CGColor(red: 0.9, green: 0.15, blue: 0.15, alpha: 1))
+                context.setStrokeColor(dragRed)
                 context.setLineWidth(3)
                 context.move(to: from); context.addLine(to: to); context.strokePath()
                 let angle = atan2(to.y - from.y, to.x - from.x)
@@ -2034,21 +2578,23 @@ extension Agent {
                 }
                 context.strokePath()
             }
-            if flag("showActionLabels"), let label = frame["label"] as? String, !label.isEmpty {
-                let text = NSAttributedString(string: String(label.prefix(80)), attributes: [
-                    .font: NSFont.systemFont(ofSize: 15, weight: .semibold), .foregroundColor: NSColor.white,
-                ])
-                let bounds = text.size()
-                let plate = CGRect(x: 12, y: CGFloat(height) - 12 - bounds.height - 12, width: bounds.width + 20, height: bounds.height + 12)
-                context.setFillColor(CGColor(gray: 0, alpha: 0.78))
+            if options.showActionLabels, let label = frame.label, !label.isEmpty,
+               let attrText = CFAttributedStringCreate(kCFAllocatorDefault, String(label.prefix(80)) as CFString, labelAttrs as CFDictionary) {
+                let ctLine = CTLineCreateWithAttributedString(attrText)
+                var ascent: CGFloat = 0, descent: CGFloat = 0, leading: CGFloat = 0
+                let textWidth = CGFloat(CTLineGetTypographicBounds(ctLine, &ascent, &descent, &leading))
+                let textHeight = ceil(ascent + descent)
+                let plate = CGRect(x: 12, y: CGFloat(height) - 12 - textHeight - 12, width: ceil(textWidth) + 20, height: textHeight + 12)
+                context.setFillColor(plateFill)
                 context.addPath(CGPath(roundedRect: plate, cornerWidth: 7, cornerHeight: 7, transform: nil))
                 context.fillPath()
-                NSGraphicsContext.saveGraphicsState()
-                NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
-                text.draw(at: NSPoint(x: plate.minX + 10, y: plate.minY + 6))
-                NSGraphicsContext.restoreGraphicsState()
+                context.saveGState()
+                context.textMatrix = .identity
+                context.textPosition = CGPoint(x: plate.minX + 10, y: plate.minY + 6 + descent)
+                CTLineDraw(ctLine, context)
+                context.restoreGState()
             }
-            if flag("showProgressBar") {
+            if options.showProgressBar {
                 context.setFillColor(orange)
                 context.fill(CGRect(x: 0, y: 0, width: CGFloat(width) * CGFloat(index + 1) / CGFloat(pictures.count), height: 5))
             }
@@ -2056,7 +2602,14 @@ extension Agent {
             let delay = index == pictures.count - 1 ? 1.6 : 0.9
             CGImageDestinationAddImage(out, drawn, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: delay]] as CFDictionary)
         }
-        guard CGImageDestinationFinalize(out) else { throw GIFFailure(errorDescription: "the GIF writer failed") }
+        guard !Task.isCancelled else {
+            try? FileManager.default.removeItem(at: file)
+            throw CancellationError()
+        }
+        guard CGImageDestinationFinalize(out) else {
+            try? FileManager.default.removeItem(at: file)
+            throw GIFFailure(errorDescription: "the GIF writer failed")
+        }
         return (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int) ?? 0
     }
 }

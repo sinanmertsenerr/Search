@@ -1,5 +1,6 @@
 import AppKit
 import AuthenticationServices
+import Combine
 import SwiftUI
 import WebKit
 
@@ -168,7 +169,7 @@ final class Bench {
         let bound = withUnsafePointer(to: &address) { pointer in
             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, size) }
         }
-        guard bound == 0, chmod(path, 0o600) == 0, listen(fd, 8) == 0 else {
+        guard bound == 0, chmod(path, 0o600) == 0, listen(fd, 64) == 0 else {
             close(fd)
             unlink(path)
             return
@@ -205,28 +206,42 @@ final class Bench {
     }
 
     private func accept() {
-        guard listener >= 0 else { return }
-        let fd = Darwin.accept(listener, nil, nil)
-        guard fd >= 0 else { return }
-        // Only this user. The file mode already says so; this says it again,
-        // for the day the folder's permissions are not what they were.
-        var uid = uid_t(0)
-        var gid = gid_t(0)
-        guard getpeereid(fd, &uid, &gid) == 0, uid == getuid() else {
-            close(fd)
-            return
+        // Drain up to 64 pending connections per wakeup so parallel fan-outs
+        // don't wait one run-loop turn per accept().
+        for _ in 0..<64 {
+            guard listener >= 0 else { return }
+            let fd = Darwin.accept(listener, nil, nil)
+            if fd < 0 {
+                if errno == EINTR { continue }
+                return
+            }
+            // Only this user. The file mode already says so; this says it again,
+            // for the day the folder's permissions are not what they were.
+            var uid = uid_t(0)
+            var gid = gid_t(0)
+            guard getpeereid(fd, &uid, &gid) == 0, uid == getuid() else {
+                close(fd)
+                continue
+            }
+            // An answer written to a script that has gone fails, and that is all:
+            // left to SIGPIPE, it ended the whole browser — a script that stopped
+            // waiting before its batch was done took every tab with it.
+            var one: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+            // macOS defaults AF_UNIX stream buffers to 8 KB, causing `say()` to
+            // hit EAGAIN + usleep(2000) on @MainActor for replies like a.read or
+            // a.shot. Best-effort 256 KB avoids main-thread stalls while keeping
+            // say()'s hardened EAGAIN loop intact for even larger payloads.
+            var bufSize: Int32 = 262_144
+            setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufSize, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufSize, socklen_t(MemoryLayout<Int32>.size))
+            let client = Client(fd: fd) { [weak self] request, ticket, answer in
+                self?.handle(request, ticket, answer)
+            } gone: { [weak self] fd in
+                self?.clients[fd] = nil
+            }
+            clients[fd] = client
         }
-        // An answer written to a script that has gone fails, and that is all:
-        // left to SIGPIPE, it ended the whole browser — a script that stopped
-        // waiting before its batch was done took every tab with it.
-        var one: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-        let client = Client(fd: fd) { [weak self] request, ticket, answer in
-            self?.handle(request, ticket, answer)
-        } gone: { [weak self] fd in
-            self?.clients[fd] = nil
-        }
-        clients[fd] = client
     }
 
     // MARK: - one connection
@@ -237,7 +252,23 @@ final class Bench {
     /// for a script that was told it failed and may well try again.
     final class Ticket {
         private(set) var cancelled = false
-        func cancel() { cancelled = true }
+        private var cleanups: [() -> Void] = []
+
+        func onCancel(_ cleanup: @escaping () -> Void) {
+            if cancelled {
+                cleanup()
+                return
+            }
+            cleanups.append(cleanup)
+        }
+
+        func cancel() {
+            guard !cancelled else { return }
+            cancelled = true
+            let pending = cleanups
+            cleanups.removeAll()
+            pending.forEach { $0() }
+        }
     }
 
     /// Reads until a newline, hands the line up, writes the answer, closes.
@@ -520,7 +551,7 @@ final class Bench {
         case "wait":
             guard let tab = find(request, in: browser) else { answer(missing(request)); return }
             let limit = Date().addingTimeInterval(request["seconds"] as? Double ?? 20)
-            wait(for: tab, until: limit, answer)
+            wait(for: tab, until: limit, ticket: ticket, answer)
 
         case "sleep":
             // The sweep the timer makes once a minute, now — test runs only,
@@ -2531,48 +2562,130 @@ final class Bench {
         CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
     }
 
+    /// Tracks one pending Combine-driven `wait(for:until:)` observation so its
+    /// subscription and deadline timer are always torn down together, once.
+    @MainActor
+    private final class LoadWaiter {
+        var watch: AnyCancellable?
+        var timer: DispatchWorkItem?
+        private(set) var finished = false
+
+        func finish() -> Bool {
+            guard !finished else { return false }
+            finished = true
+            watch?.cancel()
+            watch = nil
+            timer?.cancel()
+            timer = nil
+            return true
+        }
+    }
+
     /// Once the page has stopped loading, or the time is up.
-    func wait(for tab: Tab, until limit: Date, _ answer: @escaping ([String: Any]) -> Void) {
-        if !tab.loading, tab.address != nil {
+    /// Observes `tab.$loading` and `tab.$address` via Combine instead of
+    /// polling every 25 ms, waking immediately when WebKit finishes navigation.
+    func wait(for tab: Tab, until limit: Date, ticket: Ticket? = nil, _ answer: @escaping ([String: Any]) -> Void) {
+        guard ticket?.cancelled != true else { return }
+
+        let finishLoaded: (Tab) -> Void = { [weak self] tab in
+            guard let self, ticket?.cancelled != true else { return }
             // A beat for what the page does as it comes up (see `settle`).
-            settle(tab, until: Date().addingTimeInterval(0.25)) { [weak self] in
-                guard let self else { return }
-                var out = describe(tab)
+            self.settle(tab, until: Date().addingTimeInterval(0.25), ticket: ticket) { [weak self, weak tab] in
+                guard let self, let tab, ticket?.cancelled != true else { return }
+                var out = self.describe(tab)
                 if let failure = tab.failure { out["failure"] = failure }
                 answer(out)
             }
+        }
+
+        if !tab.loading, tab.address != nil {
+            finishLoaded(tab)
             return
         }
-        guard Date() < limit else {
+        let remaining = limit.timeIntervalSinceNow
+        guard remaining > 0 else {
             var out = describe(tab)
             out["timeout"] = true
             answer(out)
             return
         }
-        // Looked at often: it is one flag, and every tenth of a second
-        // waited here was a tenth of a second on every page Claude opened.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { [weak self] in
-            self?.wait(for: tab, until: limit, answer)
+
+        let waiter = LoadWaiter()
+        ticket?.onCancel { [weak waiter] in
+            _ = waiter?.finish()
         }
+
+        let timeout = DispatchWorkItem { [weak self, weak tab] in
+            guard waiter.finish(), ticket?.cancelled != true else { return }
+            guard let self, let tab else { return }
+            var out = self.describe(tab)
+            out["timeout"] = true
+            answer(out)
+        }
+        waiter.timer = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: timeout)
+
+        waiter.watch = tab.$loading.combineLatest(tab.$address)
+            .sink(
+                receiveCompletion: { _ in
+                    guard waiter.finish(), ticket?.cancelled != true else { return }
+                    answer(["error": "tab closed"])
+                },
+                receiveValue: { [weak self, weak tab] isLoading, address in
+                    if ticket?.cancelled == true {
+                        _ = waiter.finish()
+                        return
+                    }
+                    guard !isLoading, address != nil else { return }
+                    guard waiter.finish() else { return }
+                    // `@Published` emits in `willSet`, before `tab.loading` and
+                    // `tab.failure` have been updated. Yield one main-queue turn
+                    // so `describe(tab)` sees the settled post-load state.
+                    DispatchQueue.main.async { [weak self, weak tab] in
+                        guard let self, let tab, ticket?.cancelled != true else { return }
+                        if tab.loading, limit.timeIntervalSinceNow > 0 {
+                            self.wait(for: tab, until: limit, ticket: ticket, answer)
+                            return
+                        }
+                        finishLoaded(tab)
+                    }
+                }
+            )
     }
 
     /// A loaded page, left to its scripts until none of the requests they
     /// started is still open — seen twice, 25 ms apart — or the deadline.
-    /// It was a quarter of a second every time: most of a navigation to a
-    /// page that loads in thirty milliseconds, and for a page that fetches
-    /// for longer no surer than this. Without the listener that counts
-    /// requests (see Agent.hook), a loaded page counts as quiet.
-    private func settle(_ tab: Tab, until deadline: Date, quiet: Bool = false, _ then: @escaping () -> Void) {
-        guard Date() < deadline, let web = tab.built else { then(); return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { [weak self] in
+    /// Without the listener that counts requests (see Agent.hook), a loaded
+    /// page counts as quiet.
+    private func settle(
+        _ tab: Tab,
+        until deadline: Date,
+        quiet: Bool = false,
+        immediate: Bool = true,
+        ticket: Ticket? = nil,
+        _ then: @escaping () -> Void
+    ) {
+        guard ticket?.cancelled != true else { return }
+        guard Date() < deadline, tab.built != nil else { then(); return }
+        let probe: () -> Void = { [weak self, weak tab] in
+            guard ticket?.cancelled != true else { return }
+            guard let tab, let web = tab.built else { then(); return }
             web.callAsyncJavaScript(Agent.idle, arguments: [:], in: nil, in: .page) { result in
                 MainActor.assumeIsolated {
-                    let idle = (try? result.get()) as? Bool == true
+                    guard ticket?.cancelled != true else { return }
+                    let value = try? result.get()
+                    // Agent.idle returns `{ idle: Bool, long?: Int }` (legacy callers returned Bool).
+                    let idle = (value as? Bool == true) || ((value as? [String: Any])?["idle"] as? Bool == true)
                     if idle, quiet { then(); return }
-                    guard let self else { then(); return }
-                    self.settle(tab, until: deadline, quiet: idle, then)
+                    guard let self, Date() < deadline else { then(); return }
+                    self.settle(tab, until: deadline, quiet: idle, immediate: false, ticket: ticket, then)
                 }
             }
+        }
+        if immediate {
+            probe()
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { probe() }
         }
     }
 
