@@ -177,6 +177,10 @@ final class Bench {
 
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
         source.setEventHandler { [weak self] in self?.accept() }
+        // Closing `fd` in the cancel handler waits until libdispatch has
+        // detached its kqueue watch, so another open cannot reuse the number
+        // while the source still owns it (see Sync.swift).
+        source.setCancelHandler { close(fd) }
         source.resume()
         accepting = source
         listener = fd
@@ -187,7 +191,6 @@ final class Bench {
         guard running else { return }
         accepting?.cancel()
         accepting = nil
-        close(listener)
         listener = -1
         unlink(Bench.socket.path)
         clients.values.forEach { $0.drop() }
@@ -202,6 +205,7 @@ final class Bench {
     }
 
     private func accept() {
+        guard listener >= 0 else { return }
         let fd = Darwin.accept(listener, nil, nil)
         guard fd >= 0 else { return }
         // Only this user. The file mode already says so; this says it again,
@@ -262,10 +266,16 @@ final class Bench {
             fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
             source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
             source.setEventHandler { [weak self] in self?.read() }
+            source.setCancelHandler { close(fd) }
             source.resume()
         }
 
+        deinit {
+            if !source.isCancelled { source.cancel() }
+        }
+
         private func read() {
+            guard !closed else { return }
             var chunk = [UInt8](repeating: 0, count: 65536)
             let count = Darwin.read(fd, &chunk, chunk.count)
             if count <= 0 {
@@ -301,29 +311,52 @@ final class Bench {
         private func say(_ answer: [String: Any]) {
             guard !answered, !closed else { return }
             answered = true
-            var out = (try? JSONSerialization.data(withJSONObject: answer)) ?? Data("{\"error\":\"unwritable answer\"}".utf8)
+            // Check validity first: `JSONSerialization.data` throws an
+            // uncatchable ObjC `NSInvalidArgumentException` on NaN or
+            // Infinity (such as from JavaScript or a null CGRect).
+            let fallback = Data("{\"error\":\"unwritable answer\"}".utf8)
+            var out = JSONSerialization.isValidJSONObject(answer)
+                ? ((try? JSONSerialization.data(withJSONObject: answer)) ?? fallback)
+                : fallback
             out.append(0x0A)
             out.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
                 var sent = 0
+                var waits = 0
                 while sent < raw.count {
-                    let n = write(fd, raw.baseAddress! + sent, raw.count - sent)
-                    if n <= 0 {
-                        if errno == EAGAIN { usleep(2000); continue }
-                        break
+                    let n = Darwin.write(fd, base + sent, raw.count - sent)
+                    if n > 0 {
+                        sent += n
+                        continue
                     }
-                    sent += n
+                    // A zero write does not set `errno`; stop rather than read
+                    // a stale error, and bound EAGAIN retries so a stalled
+                    // peer cannot freeze the main thread.
+                    if n == 0 { break }
+                    let err = errno
+                    if err == EINTR, waits < 250 {
+                        waits += 1
+                        continue
+                    }
+                    if (err == EAGAIN || err == EWOULDBLOCK), waits < 250 {
+                        waits += 1
+                        usleep(2000)
+                        continue
+                    }
+                    break
                 }
             }
             drop()
         }
 
         /// Once: the descriptor's number may be another file's after it.
+        /// Closing happens in the source's cancel handler once libdispatch
+        /// finishes tearing down its watch.
         func drop() {
             guard !closed else { return }
             closed = true
             ticket.cancel()
             if !source.isCancelled { source.cancel() }
-            close(fd)
             gone(fd)
         }
     }
@@ -1120,11 +1153,18 @@ final class Bench {
             // in the window.
             let middle = web.convert(CGPoint(x: web.bounds.midX, y: web.bounds.midY), to: nil)
             let ground = NSScreen.screens.first?.frame.height ?? 0
-            func send(_ phase: Int64, _ delta: Double) {
-                guard let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: 0, wheel2: Int32(delta), wheel3: 0) else { return }
+            // DY: a little up or down along the way, as a hand never swipes
+            // dead level. GLIDE: the momentum events a flick sends after the
+            // fingers lift — they reach whatever page is there by then.
+            let drift = request["dy"] as? Double ?? 0
+            let glide = request["glide"] as? Int ?? 0
+            func send(_ phase: Int64, _ delta: Double, _ vertical: Double = 0, momentum: Int64 = 0) {
+                guard let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: Int32(vertical), wheel2: Int32(delta), wheel3: 0) else { return }
                 cg.location = CGPoint(x: middle.x, y: ground - middle.y)
                 cg.setIntegerValueField(CGEventField(rawValue: 88)!, value: 1) // kCGScrollWheelEventIsContinuous
                 cg.setIntegerValueField(CGEventField(rawValue: 99)!, value: phase) // kCGScrollWheelEventScrollPhase
+                cg.setIntegerValueField(CGEventField(rawValue: 123)!, value: momentum) // kCGScrollWheelEventMomentumPhase
+                cg.setIntegerValueField(CGEventField(rawValue: 96)!, value: Int64(vertical)) // kCGScrollWheelEventPointDeltaAxis1
                 cg.setIntegerValueField(CGEventField(rawValue: 97)!, value: Int64(delta)) // kCGScrollWheelEventPointDeltaAxis2
                 if let event = NSEvent(cgEvent: cg) { web.scrollWheel(with: event) }
             }
@@ -1137,11 +1177,20 @@ final class Bench {
                 send(1, 0)
                 for n in 1...steps {
                     DispatchQueue.main.asyncAfter(deadline: .now() + ms / 1000 * Double(n) / Double(steps)) {
-                        send(2, dx / Double(steps))
-                        if n == steps { send(4, 0) }
+                        send(2, dx / Double(steps), drift / Double(steps))
+                        if n == steps {
+                            send(4, 0)
+                            for g in 0..<glide {
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.016 * Double(g + 1)) {
+                                    let fade = pow(0.92, Double(g + 1)), last = g == glide - 1
+                                    send(0, last ? 0 : dx / Double(steps) * fade, last ? 0 : drift / Double(steps) * fade,
+                                         momentum: g == 0 ? 1 : (last ? 3 : 2))
+                                }
+                            }
+                        }
                     }
                 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + ms / 1000 + 1.2) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + ms / 1000 + 0.016 * Double(glide) + 1.2) {
                     answer(["before": before, "after": tab.address?.absoluteString ?? "", "zoom": Double(web.magnification)])
                 }
             }
@@ -1236,6 +1285,116 @@ final class Bench {
             default: answer(["error": "pin ID essential|line|none|close, or pin clear"]); return
             }
             answer(["at": browser.tabs.firstIndex { $0.id == tab.id } ?? -1, "asleep": tab.asleep])
+
+        case "groups":
+            // The tabs' groups, and what the column's own controls do to
+            // them. `press` is the group's line pressed where a hand would,
+            // `drag` a hand carrying a line; both go through the window's
+            // real views. Only on a SEARCH_PROBE run.
+            guard Store.testing else { answer(["error": "groups only works on a --test run"]); return }
+            let name = request["name"] as? String ?? ""
+            let group = browser.groups.first { $0.name == name }
+            func presser(_ index: Int) -> GroupPresser? {
+                func all(in view: NSView) -> [GroupPresser] {
+                    (view as? GroupPresser).map { [$0] } ?? view.subviews.flatMap(all)
+                }
+                guard let frame = Links.window?.contentView?.superview else { return nil }
+                let found = all(in: frame).sorted {
+                    $0.convert($0.bounds, to: nil).minY > $1.convert($1.bounds, to: nil).minY
+                }
+                return found.indices.contains(index) ? found[index] : nil
+            }
+            func state() -> [String: Any] {
+                [
+                    "groups": browser.groups.map { group in
+                        ["name": group.name, "site": group.site, "folded": group.folded,
+                         "tabs": browser.tabs.filter { $0.group == group.id }.map(\.label)] as [String: Any]
+                    },
+                    "free": browser.tabs.filter { $0.place == .loose && $0.group == nil }.map(\.label),
+                    "row": browser.tabs.map(\.label),
+                    "active": browser.active?.label ?? "",
+                    "canGroup": browser.canGroup,
+                    "closed": browser.closedGroups.map(\.pages.count),
+                    "editing": browser.editingGroup != nil,
+                    "ghosts": browser.ghosts.count,
+                ]
+            }
+            switch request["how"] as? String ?? "state" {
+            case "state": break
+            case "group": browser.groupBySite()
+            case "clear": browser.clearTabs()
+            case "new": browser.newTab()
+            case "reopen": browser.reopen()
+            case "switch": browser.prefs.tabGroups = request["name"] as? String != "off"
+            case "fold": if let group { browser.toggleFold(group.id) }
+            case "ungroup": if let group { browser.ungroup(group.id) }
+            case "close": if let group { browser.closeGroup(group.id) }
+            case "undo": if let last = browser.closedGroups.last { browser.reopenGroup(last) }
+            case "rename": if let group { browser.beginGroupRename(group.id); browser.finishGroupRename(group.id, name: request["to"] as? String ?? "") }
+            case "press":
+                guard let window = Links.window, let view = presser(request["index"] as? Int ?? 0) else {
+                    answer(["error": "no group line there"])
+                    return
+                }
+                let middle = view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+                let clicks = request["clicks"] as? Int ?? 1
+                for click in 1...max(1, clicks) {
+                    for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                        guard let event = NSEvent.mouseEvent(
+                            with: type, location: middle, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                            windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: click,
+                            pressure: type == .leftMouseUp ? 0 : 1
+                        ) else { continue }
+                        if type == .leftMouseDown { view.mouseDown(with: event) } else { view.mouseUp(with: event) }
+                    }
+                }
+            case "where":
+                guard let view = presser(request["index"] as? Int ?? 0), let window = Links.window else {
+                    answer(["error": "no group line there"])
+                    return
+                }
+                let box = view.convert(view.bounds, to: nil)
+                answer(["x": box.midX, "y": window.frame.height - box.midY])
+                return
+            case "drag":
+                guard let window = Links.window, let from = request["from"] as? [Double], let to = request["to"] as? [Double],
+                      from.count == 2, to.count == 2
+                else { answer(["error": "drag needs from and to"]); return }
+                NSApp.activate(ignoringOtherApps: true)
+                window.makeKeyAndOrderFront(nil)
+                let height = Double(window.frame.height)
+                func send(_ type: NSEvent.EventType, _ x: Double, _ y: Double) {
+                    guard let event = NSEvent.mouseEvent(
+                        with: type, location: NSPoint(x: x, y: height - y), modifierFlags: [],
+                        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                        context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1
+                    ) else { return }
+                    window.sendEvent(event)
+                }
+                let steps = request["steps"] as? Int ?? 24
+                func step(_ n: Int) {
+                    let t = Double(n) / Double(steps)
+                    let (x, y) = (from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t)
+                    if n == 0 { send(.leftMouseDown, x, y) }
+                    send(.leftMouseDragged, x, y)
+                    if n < steps {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { step(n + 1) }
+                    } else {
+                        send(.leftMouseUp, x, y)
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                            answer(state().merging(["key": window.isKeyWindow, "appActive": NSApp.isActive]) { $1 })
+                        }
+                    }
+                }
+                // Dropped by a window that isn't key yet, which takes a moment.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { step(0) }
+                return
+            default:
+                answer(["error": "groups [state|group|clear|new|reopen|switch on|off|fold NAME|ungroup NAME|close NAME|undo|rename NAME TO|press N [CLICKS]|where N|drag X Y X Y]"])
+                return
+            }
+            // After the animation's start, so what is asked of it has landed.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { answer(state()) }
 
         case "window":
             // The browser's window, when a probe started hidden came up
@@ -1769,6 +1928,68 @@ final class Bench {
             default: break
             }
 
+        case "vpn":
+            // The VPN: its state and what has gone through it; on and off on
+            // a test run; the panel from its button drawn to a PNG.
+            let vpn = Vpn.shared
+            func state() -> [String: Any] {
+                let phase: String
+                switch vpn.phase {
+                case .off: phase = "off"
+                case .connecting: phase = "connecting"
+                case .reconnecting: phase = "reconnecting"
+                case .on: phase = "on"
+                case .failed(let why): phase = "failed: " + why
+                }
+                return ["phase": phase, "configured": vpn.configured, "server": vpn.server.host,
+                        "proxies": Vpn.proxies.count, "exit": vpn.exit?.ip ?? "", "latency": vpn.latency ?? -1,
+                        "down": vpn.meter.down, "up": vpn.meter.up, "connections": vpn.meter.connections,
+                        "month": vpn.meter.month, "late": vpn.late, "calls": vpn.callsRelay ?? (vpn.wanted ? "blocked" : "untouched"),
+                        // Pages whose store isn't pointed where the rest are: should be none.
+                        "uncovered": Web.pages.allObjects.filter { $0.configuration.websiteDataStore.proxyConfigurations.count != Vpn.proxies.count }.count,
+                        "pages": Web.pages.allObjects.count,
+                        "sites": vpn.meter.sites.map { ["site": $0.site, "bytes": $0.bytes] }]
+            }
+            switch request["what"] as? String ?? "state" {
+            case "on", "off":
+                guard Store.testing else { answer(["error": "vpn on|off only works on a --test run"]); return }
+                request["what"] as? String == "on" ? vpn.turnOn() : vpn.turnOff()
+                answer(state())
+            case "forget", "import":
+                // What Forget this server, and Import client.yaml… then Save, do.
+                guard Store.testing else { answer(["error": "vpn forget|import only works on a --test run"]); return }
+                if request["what"] as? String == "forget" {
+                    vpn.use(VpnServer())
+                } else {
+                    guard let path = request["path"] as? String, let text = try? String(contentsOfFile: path, encoding: .utf8)
+                    else { answer(["error": "vpn import needs a readable client.yaml"]); return }
+                    vpn.use(VpnServer.reading(yaml: text))
+                }
+                answer(state())
+            case "measure":
+                Task { @MainActor in await vpn.measure(); answer(state()) }
+            case "panel":
+                guard let path = request["path"] as? String else { answer(["error": "vpn panel needs a path"]); return }
+                let host = NSHostingView(rootView: VpnPanel(vpn: vpn, meter: vpn.meter).fixedSize())
+                host.frame = NSRect(origin: .zero, size: host.fittingSize)
+                let window = NSWindow(contentRect: host.frame, styleMask: .borderless, backing: .buffered, defer: false)
+                window.appearance = NSApp.effectiveAppearance
+                window.contentView = host
+                host.layoutSubtreeIfNeeded()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                    host.frame = NSRect(origin: .zero, size: host.fittingSize)
+                    guard let picture = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { answer(["error": "nothing drawn"]); return }
+                    host.cacheDisplay(in: host.bounds, to: picture)
+                    do {
+                        try picture.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+                        answer(["saved": path])
+                    } catch { answer(["error": error.localizedDescription]) }
+                    window.contentView = nil
+                }
+            default:
+                answer(state())
+            }
+
         case "strip":
             // The row of tabs across the top, drawn off screen at a width,
             // with what the browser has now — for what the row looks like
@@ -2152,10 +2373,9 @@ final class Bench {
                     "id": item.id, "name": item.name, "version": item.version, "enabled": item.enabled,
                     "loaded": context != nil,
                     "base": context?.baseURL.absoluteString ?? "",
-                    "errors": (context?.errors ?? []).map { error in
-                        let e = error as NSError
-                        let under = (e.userInfo[NSUnderlyingErrorKey] as? NSError).map { " ← \($0.localizedDescription) \($0.userInfo)" } ?? ""
-                        return e.localizedDescription + under + (e.userInfo.isEmpty ? "" : " \(e.userInfo.filter { $0.key != NSLocalizedDescriptionKey && $0.key != NSUnderlyingErrorKey })")
+                    "errors": (context.map(Extensions.errors(of:)) ?? []).map { e in
+                        let under = Extensions.errors(in: [e.userInfo[NSUnderlyingErrorKey]].compactMap { $0 } as NSArray).first.map { " ← \($0.text) \($0.userInfo)" } ?? ""
+                        return e.text + under + (e.userInfo.isEmpty ? "" : " \(e.userInfo.filter { $0.key != NSLocalizedDescriptionKey && $0.key != NSUnderlyingErrorKey })")
                     },
                     "reported": extensions.errors[item.id] ?? [],
                     "action": action?.label ?? "", "badge": action?.badgeText ?? "",
@@ -2277,6 +2497,7 @@ final class Bench {
             "asleep": tab.asleep,
             "pin": tab.pin ?? "",
             "kept": tab.kept,
+            "group": tab.group.flatMap { id in browser?.groups.first { $0.id == id }?.name } ?? "",
             "shy": tab.shy,
             "noisy": tab.noisy,
             "muted": tab.muted,

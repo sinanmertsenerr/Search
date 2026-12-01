@@ -97,7 +97,8 @@ extension Browser {
         source.setEventHandler { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, let event = self.pressure?.data else { return }
-                self.sleepIdle(within: event.contains(.critical) ? 0 : 5 * 60)
+                let critical = event.contains(.critical)
+                self.sleepIdle(within: critical ? 0 : 5 * 60, urgent: critical)
             }
         }
         source.resume()
@@ -106,23 +107,26 @@ extension Browser {
 
     /// Every tab that has gone long enough without being looked at, the one
     /// left longest first.
-    func sleepIdle(within given: TimeInterval? = nil) {
+    func sleepIdle(within given: TimeInterval? = nil, urgent: Bool = false) {
         guard prefs.sleepsTabs else { return }
         let wait = given ?? Browser.sleepAfter
         let heavyWait = min(wait, Browser.heavyAfter)
         let now = Date()
         // The rows of the other spaces too: parked is not the same as used.
         let all = tabs + parkedTabs
-        let idle = all.filter { now.timeIntervalSince($0.touched) >= wait && awake(because: $0) == nil }
+        let idle = all.filter {
+            !sleeping.contains($0.id) && now.timeIntervalSince($0.touched) >= wait && awake(because: $0) == nil
+        }
         let asleep = Set(idle.map(\.id))
         let heavy = all.filter {
-            !asleep.contains($0.id) && now.timeIntervalSince($0.touched) >= heavyWait
+            !asleep.contains($0.id) && !sleeping.contains($0.id)
+                && now.timeIntervalSince($0.touched) >= heavyWait
                 && awake(because: $0, heavy: true) == nil
                 && (footprint(of: $0) ?? 0) >= Browser.heavyLine
         }
         let heavyIDs = Set(heavy.map(\.id))
         for tab in (idle + heavy).sorted(by: { $0.touched < $1.touched }) {
-            self.sleep(tab, heavy: heavyIDs.contains(tab.id))
+            self.sleep(tab, heavy: heavyIDs.contains(tab.id), urgent: urgent)
         }
     }
 
@@ -152,29 +156,85 @@ extension Browser {
     /// Asks the page whether it holds anything typed, pictures it, then lets
     /// it go — looking again at each step, since each takes a moment and you
     /// may have gone back to the tab in the meantime.
-    func sleep(_ tab: Tab, heavy: Bool = false, done: ((String) -> Void)? = nil) {
+    ///
+    /// In-flight tabs are tracked in `sleeping` so bursts of memory-pressure
+    /// events or sweeps can't stack duplicate work on the same tab. Under
+    /// critical memory pressure (`urgent`), or when several Retina snapshots
+    /// are already in flight, the picture is skipped so shedding memory never
+    /// spikes allocations right ahead of jetsam.
+    func sleep(_ tab: Tab, heavy: Bool = false, urgent: Bool = false, done: ((String) -> Void)? = nil) {
         if let reason = awake(because: tab, heavy: heavy) {
             done?(reason)
             return
         }
+        let id = tab.id
+        guard sleeping.insert(id).inserted else {
+            done?("already going to sleep")
+            return
+        }
+        var settled = false
+        var answeredUnsaved = false
+        let finish: (String) -> Void = { [weak self] reason in
+            guard !settled else { return }
+            settled = true
+            self?.sleeping.remove(id)
+            done?(reason)
+        }
+        let putToSleep: (Tab, Data?) -> Void = { [weak self] tab, picture in
+            guard let self else { return finish("gone") }
+            if let reason = self.awake(because: tab, heavy: heavy) {
+                return finish(reason)
+            }
+            tab.sleep(picture: picture)
+            finish("asleep")
+        }
+        // A wedged or dying page process may never answer a script call;
+        // never leave the tab stuck in `sleeping`.
+        DispatchQueue.main.asyncAfter(deadline: .now() + (urgent ? 2 : 5)) { [weak tab] in
+            guard !answeredUnsaved, !settled else { return }
+            if urgent, let tab {
+                putToSleep(tab, nil)
+            } else {
+                finish("didn't answer")
+            }
+        }
         tab.unsaved { [weak self, weak tab] typed in
-            guard let self, let tab else { return }
+            answeredUnsaved = true
+            guard !settled else { return }
+            guard let self, let tab else { return finish("gone") }
             if typed {
-                done?("holding something typed")
+                finish("holding something typed")
                 return
             }
             if let reason = self.awake(because: tab, heavy: heavy) {
-                done?(reason)
+                finish(reason)
                 return
             }
-            tab.snapshot { [weak self, weak tab] picture in
-                guard let self, let tab else { return }
-                if let reason = self.awake(because: tab, heavy: heavy) {
-                    done?(reason)
-                    return
-                }
-                tab.sleep(picture: picture)
-                done?("asleep")
+            // Under critical pressure, or when several Retina snapshots are
+            // already in flight, drop the view without allocating another
+            // full-resolution bitmap right ahead of jetsam.
+            guard !urgent, self.snapshotting < 3 else {
+                putToSleep(tab, nil)
+                return
+            }
+            self.snapshotting += 1
+            var snapped = false
+            let endSnapshot: () -> Void = { [weak self] in
+                guard !snapped else { return }
+                snapped = true
+                self?.snapshotting = max(0, (self?.snapshotting ?? 1) - 1)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak tab] in
+                guard !snapped else { return }
+                endSnapshot()
+                guard !settled else { return }
+                if let tab { putToSleep(tab, nil) } else { finish("gone") }
+            }
+            tab.snapshot { [weak tab] picture in
+                endSnapshot()
+                guard !settled else { return }
+                guard let tab else { return finish("gone") }
+                putToSleep(tab, picture)
             }
         }
     }

@@ -82,15 +82,31 @@ enum ExtensionNative {
         // have left its host behind.
         stopOrphans()
         let pipe = HostPipe(program: program, origin: "chrome-extension://\(extensionID)/")
-        try pipe.start()
-        pipe.onMessage = { message in
-            DispatchQueue.main.async { port.sendMessage(message, completionHandler: nil) }
-        }
-        pipe.onExit = {
-            DispatchQueue.main.async { if !port.isDisconnected { port.disconnect() } }
+        // Wire handlers and register the pipe before starting the host: a
+        // host that exits at once can finish before the next line runs, which
+        // would leave onExit unset and its entry stranded in Live.
+        //
+        // The port is held weakly by everything it holds itself. Its own
+        // handlers holding it made a cycle, port to handler to port and
+        // pipe, that WebKit never broke: each host that ever ran kept its
+        // two pipe ends open, an extension that retries (Bitwarden, its app
+        // not running) left thousands, and once Search ran out of files the
+        // VPN's relay, which every page goes through, could take no more.
+        pipe.onMessage = { [weak port] message in
+            DispatchQueue.main.async { port?.sendMessage(message, completionHandler: nil) }
         }
         var beating: Timer?
-        port.messageHandler = { message, _ in
+        pipe.onExit = { [weak port] in
+            DispatchQueue.main.async {
+                beating?.invalidate()
+                beating = nil
+                guard let port else { return }
+                port.messageHandler = nil
+                port.disconnectHandler = nil
+                if !port.isDisconnected { port.disconnect() }
+            }
+        }
+        port.messageHandler = { [weak port] message, _ in
             guard let message else { return }
             // A worker's shim asking whether the port has arrived (see the
             // shim, after its WebSocket): answered here, never passed on.
@@ -98,7 +114,7 @@ enum ExtensionNative {
                 // The shim's answer to "alive" (below) is only the worker
                 // keeping itself: nothing to say back.
                 guard (word as? String) == "here?" else { return }
-                port.sendMessage(["__searchNative": "here"], completionHandler: nil)
+                port?.sendMessage(["__searchNative": "here"], completionHandler: nil)
                 // Asked, it is a worker's port, and WebKit unloads a worker
                 // that hasn't posted on a port for two minutes: iCloud
                 // Passwords then forgets it was paired and asks for a code
@@ -107,8 +123,8 @@ enum ExtensionNative {
                 // shim, has the worker answer on it, which is what WebKit
                 // counts.
                 if beating == nil {
-                    beating = Timer.scheduledTimer(withTimeInterval: 25, repeats: true) { timer in
-                        guard !port.isDisconnected else { timer.invalidate(); return }
+                    beating = Timer.scheduledTimer(withTimeInterval: 25, repeats: true) { [weak port] timer in
+                        guard let port, !port.isDisconnected else { timer.invalidate(); return }
                         port.sendMessage(["__searchNative": "alive"], completionHandler: nil)
                     }
                 }
@@ -116,8 +132,25 @@ enum ExtensionNative {
             }
             try? pipe.write(message)
         }
-        port.disconnectHandler = { _ in beating?.invalidate(); pipe.stop() }
+        port.disconnectHandler = { _ in
+            beating?.invalidate()
+            beating = nil
+            pipe.stop()
+        }
         Live.keep(pipe, for: port)
+        do {
+            try pipe.start()
+        } catch {
+            beating?.invalidate()
+            beating = nil
+            port.messageHandler = nil
+            port.disconnectHandler = nil
+            pipe.onMessage = nil
+            pipe.onExit = nil
+            Live.drop(pipe)
+            pipe.stop()
+            throw error
+        }
     }
 
     /// WebKit doesn't always say when a port goes: an extension unloaded —
@@ -129,19 +162,35 @@ enum ExtensionNative {
     /// connected keeps its own.
     @MainActor
     static func stopOrphans() {
-        for (pipe, port) in Live.pipes.values where port.isDisconnected { pipe.stop() }
+        for (pipe, port) in Live.all where port.isDisconnected { pipe.stop() }
     }
 
     /// Hosts that are connected, held until they end.
     private enum Live {
-        nonisolated(unsafe) static var pipes: [ObjectIdentifier: (pipe: HostPipe, port: WKWebExtension.MessagePort)] = [:]
+        private static let lock = NSLock()
+        nonisolated(unsafe) private static var pipes: [ObjectIdentifier: (pipe: HostPipe, port: WKWebExtension.MessagePort)] = [:]
+
         static func keep(_ pipe: HostPipe, for port: WKWebExtension.MessagePort) {
-            pipes[ObjectIdentifier(pipe)] = (pipe, port)
+            let id = ObjectIdentifier(pipe)
+            lock.withLock { pipes[id] = (pipe, port) }
             let previous = pipe.onExit
             pipe.onExit = {
                 previous?()
-                DispatchQueue.main.async { pipes[ObjectIdentifier(pipe)] = nil }
+                DispatchQueue.main.async { drop(id) }
             }
+        }
+
+        static func drop(_ pipe: HostPipe) {
+            drop(ObjectIdentifier(pipe))
+        }
+
+        private static func drop(_ id: ObjectIdentifier) {
+            let removed = lock.withLock { pipes.removeValue(forKey: id) }
+            _ = removed
+        }
+
+        static var all: [(pipe: HostPipe, port: WKWebExtension.MessagePort)] {
+            lock.withLock { Array(pipes.values) }
         }
     }
 }
@@ -149,14 +198,46 @@ enum ExtensionNative {
 /// One host program and the framing Chrome uses to talk to it.
 @available(macOS 15.4, *)
 final class HostPipe: @unchecked Sendable {
+    /// Chrome's native messaging caps both incoming and outgoing frames at 1 MiB.
+    private static let maxFrame = 1 << 20
+    /// Bound replies buffered for `readOne()` before a caller registers.
+    private static let maxUnread = 64
+
     private let process = Process()
     private let input = Pipe()
     private let output = Pipe()
     private var buffer = Data()
     private let lock = NSLock()
-    var onMessage: ((Any) -> Void)?
-    var onExit: (() -> Void)?
+    /// Serializes stdout reads and closing across `readabilityHandler` and
+    /// `terminationHandler` so a fast-exiting host's final bytes are drained
+    /// in order before `finish()` runs.
+    private let reading = NSLock()
+    private var outputClosed = false
+    /// Writes and the closing of stdin, apart from `lock`: a write can wait
+    /// on a host that is busy writing back, which `lock` must not.
+    private let writing = NSLock()
+    private var inputClosed = false
     private var waiters: [CheckedContinuation<Any?, Error>] = []
+    /// Replies that arrived for `sendNativeMessage` (no `onMessage` handler)
+    /// before `readOne()` registered in `waiters`.
+    private var unread: [Any] = []
+    // The host's end is heard twice — its stdout closing and the process
+    // ending, each on a queue of its own — and often at the same moment, as
+    // when the Mac wakes and a helper quits. Both used to run `finish`,
+    // calling and clearing `onExit` together: its closure was released
+    // twice and the browser crashed. So the handlers are kept under the
+    // lock, and the end is taken once.
+    private var finished = false
+    private var messageHandler: ((Any) -> Void)?
+    private var exitHandler: (() -> Void)?
+    var onMessage: ((Any) -> Void)? {
+        get { lock.withLock { messageHandler } }
+        set { lock.withLock { messageHandler = newValue } }
+    }
+    var onExit: (() -> Void)? {
+        get { lock.withLock { exitHandler } }
+        set { lock.withLock { exitHandler = newValue } }
+    }
 
     init(program: URL, origin: String) {
         process.executableURL = program
@@ -168,51 +249,215 @@ final class HostPipe: @unchecked Sendable {
         // started — would take the browser with it: writing to its closed
         // pipe raises SIGPIPE. Refused, the write only fails.
         _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        // Non-blocking on our read end only: reads take whatever bytes are
+        // ready without waiting to fill a buffer or stalling when a grandchild
+        // inherits stdout. The child's write end keeps its default blocking mode.
+        let outFD = output.fileHandleForReading.fileDescriptor
+        let flags = fcntl(outFD, F_GETFL)
+        if flags >= 0 { _ = fcntl(outFD, F_SETFL, flags | O_NONBLOCK) }
+    }
+
+    deinit {
+        process.terminationHandler = nil
+        reading.withLock {
+            if !outputClosed {
+                outputClosed = true
+                output.fileHandleForReading.readabilityHandler = nil
+                try? output.fileHandleForReading.close()
+            }
+        }
+        closeInput()
     }
 
     func start() throws {
         output.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let chunk = handle.availableData
-            guard let self else { return }
-            if chunk.isEmpty {
+            // At its end a closed stdout reads empty for good: let go of it
+            // even if the pipe is already gone, or this runs on, a core's
+            // worth, for as long as the browser does.
+            guard let self else {
                 handle.readabilityHandler = nil
-                self.finish()
                 return
             }
-            self.take(chunk)
+            self.readOnce(from: handle)
         }
-        process.terminationHandler = { [weak self] _ in self?.finish() }
-        try process.run()
+        process.terminationHandler = { [weak self] _ in self?.drainAndFinish() }
+        do {
+            try process.run()
+        } catch {
+            process.terminationHandler = nil
+            reading.withLock {
+                if !outputClosed {
+                    outputClosed = true
+                    output.fileHandleForReading.readabilityHandler = nil
+                    try? output.fileHandleForReading.close()
+                }
+            }
+            try? output.fileHandleForWriting.close()
+            try? input.fileHandleForReading.close()
+            closeInput()
+            throw error
+        }
     }
 
+    private enum DrainResult {
+        case keepOpen
+        case closed
+        case oversized
+    }
+
+    /// Reads available bytes from stdout via POSIX `read` rather than legacy
+    /// `FileHandle.availableData` (which raises an uncatchable ObjC
+    /// `NSFileHandleOperationException` on pipe errors) or
+    /// `FileHandle.read(upToCount:)` (which blocks until the full count or EOF,
+    /// stalling persistent hosts that send small messages).
+    private func drainStdout(from handle: FileHandle, maxReads: Int, closeOnStop: Bool) -> DrainResult {
+        reading.lock()
+        guard !outputClosed else { reading.unlock(); return .keepOpen }
+        let fd = handle.fileDescriptor
+        var scratch = [UInt8](repeating: 0, count: 65536)
+        var result: DrainResult = closeOnStop ? .closed : .keepOpen
+        var reads = 0
+        while fd >= 0, reads < maxReads {
+            let count = Darwin.read(fd, &scratch, scratch.count)
+            if count > 0 {
+                reads += 1
+                if !take(Data(scratch[0..<count])) {
+                    result = .oversized
+                    break
+                }
+                continue
+            }
+            if count == 0 {
+                result = .closed
+                break
+            }
+            let err = errno
+            if err == EINTR { continue }
+            if err == EAGAIN || err == EWOULDBLOCK {
+                result = closeOnStop ? .closed : .keepOpen
+                break
+            }
+            result = .closed
+            break
+        }
+        if result != .keepOpen {
+            outputClosed = true
+            handle.readabilityHandler = nil
+            try? handle.close()
+        }
+        reading.unlock()
+        return result
+    }
+
+    private func readOnce(from handle: FileHandle) {
+        switch drainStdout(from: handle, maxReads: 1, closeOnStop: false) {
+        case .keepOpen:
+            break
+        case .closed:
+            finish()
+        case .oversized:
+            stop()
+            finish()
+        }
+    }
+
+    /// Drains any bytes the host already wrote to stdout before exiting,
+    /// without blocking if a grandchild inherited stdout and kept it open.
+    private func drainAndFinish() {
+        let result = drainStdout(from: output.fileHandleForReading, maxReads: 32, closeOnStop: true)
+        if result == .oversized { stop() }
+        finish()
+    }
+
+    /// Ends the host. Terminate first so any `write()` currently blocked on a
+    /// full stdin buffer unblocks with EPIPE before we close our write end;
+    /// stdout is closed once read to its end or torn down in `deinit`.
     func stop() {
-        output.fileHandleForReading.readabilityHandler = nil
         if process.isRunning { process.terminate() }
+        closeInputNonBlocking()
+    }
+
+    /// The host's stdin, closed once it has ended: whoever still holds this
+    /// pipe shouldn't hold its files too.
+    private func closeInput() {
+        writing.withLock {
+            guard !inputClosed else { return }
+            inputClosed = true
+            try? input.fileHandleForWriting.close()
+        }
+    }
+
+    /// Closes stdin immediately when `writing` is uncontended; if a `write()`
+    /// is still unwinding on another thread, hands the close off so `stop()`
+    /// and `finish()` never deadlock waiting on a blocked pipe write.
+    private func closeInputNonBlocking() {
+        if writing.try() {
+            if !inputClosed {
+                inputClosed = true
+                try? input.fileHandleForWriting.close()
+            }
+            writing.unlock()
+        } else {
+            DispatchQueue.global().async { self.closeInput() }
+        }
     }
 
     func write(_ message: Any) throws {
+        // `JSONSerialization.data(withJSONObject:)` raises an uncatchable ObjC
+        // `NSInvalidArgumentException` on NaN, Infinity, or non-JSON values;
+        // wrapping in an array validates both collections and JSON fragments.
+        guard JSONSerialization.isValidJSONObject([message]) else {
+            throw ExtensionNative.Refused(why: "Message cannot be encoded as JSON.")
+        }
         let json = try JSONSerialization.data(withJSONObject: message, options: [.fragmentsAllowed])
-        guard json.count <= 1 << 20 else { throw ExtensionNative.Refused(why: "Message too long for a native host") }
+        guard json.count <= HostPipe.maxFrame else { throw ExtensionNative.Refused(why: "Message too long for a native host") }
         var length = UInt32(json.count).littleEndian
         var frame = Data(bytes: &length, count: 4)
         frame.append(json)
-        try input.fileHandleForWriting.write(contentsOf: frame)
+        try writing.withLock {
+            guard !inputClosed else { throw ExtensionNative.Refused(why: "Native host has exited.") }
+            try input.fileHandleForWriting.write(contentsOf: frame)
+        }
     }
 
     func readOne() async throws -> Any? {
         try await withCheckedThrowingContinuation { continuation in
             lock.lock()
+            // A fast host can write its reply and exit before `readOne()`
+            // reaches `waiters`: hand back any buffered reply before failing
+            // on `finished`.
+            if !unread.isEmpty {
+                let message = unread.removeFirst()
+                lock.unlock()
+                continuation.resume(returning: message)
+                return
+            }
+            // Ended before it was asked — a host that quits at once — or
+            // this would wait for ever, holding the pipe.
+            guard !finished else {
+                lock.unlock()
+                continuation.resume(throwing: ExtensionNative.Refused(why: "Native host has exited."))
+                return
+            }
             waiters.append(continuation)
             lock.unlock()
         }
     }
 
-    private func take(_ chunk: Data) {
+    /// Appends a stdout chunk and delivers complete frames. Returns `false`
+    /// when a frame exceeds Chrome's 1 MiB limit so the caller drops the host.
+    private func take(_ chunk: Data) -> Bool {
         lock.lock()
+        guard !finished else { lock.unlock(); return false }
         buffer.append(chunk)
         var messages: [Any] = []
         while buffer.count >= 4 {
             let length = Int(buffer.prefix(4).withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).littleEndian })
+            guard length <= HostPipe.maxFrame else {
+                buffer.removeAll(keepingCapacity: false)
+                lock.unlock()
+                return false
+            }
             guard buffer.count >= 4 + length else { break }
             let body = buffer.subdata(in: 4..<(4 + length))
             buffer.removeSubrange(0..<(4 + length))
@@ -225,18 +470,34 @@ final class HostPipe: @unchecked Sendable {
             handed.append((waiters.removeFirst(), message))
         }
         let rest = messages.dropFirst(handed.count)
+        let deliver = messageHandler
+        if deliver == nil {
+            for message in rest where unread.count < HostPipe.maxUnread {
+                unread.append(message)
+            }
+        }
         lock.unlock()
         handed.forEach { $0.0.resume(returning: $0.1) }
-        rest.forEach { onMessage?($0) }
+        if let deliver {
+            rest.forEach { deliver($0) }
+        }
+        return true
     }
 
     private func finish() {
         lock.lock()
+        guard !finished else { lock.unlock(); return }
+        finished = true
         let pending = waiters
         waiters = []
+        let droppedMessage = messageHandler
+        messageHandler = nil
+        let exit = exitHandler
+        exitHandler = nil
         lock.unlock()
+        _ = droppedMessage
+        closeInputNonBlocking()
         pending.forEach { $0.resume(throwing: ExtensionNative.Refused(why: "Native host has exited.")) }
-        onExit?()
-        onExit = nil
+        exit?()
     }
 }

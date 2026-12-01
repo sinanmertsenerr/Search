@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Darwin
 
 // A window, a row of titles, and a field. Typing an address gets you a page;
 // there is nothing else to learn and nothing else to press.
@@ -15,6 +16,10 @@ struct SearchApp: App {
     @ObservedObject private var translator = Translator.shared
 
     init() {
+        // Writing to a closed pipe or socket should return EPIPE rather than
+        // end the browser: individual handles set F_SETNOSIGPIPE / SO_NOSIGPIPE,
+        // and ignoring SIGPIPE here covers everything else across the process.
+        signal(SIGPIPE, SIG_IGN)
         Launch.mark("app")
         // Another Mac's settings, before anything here reads one (see Sync.swift).
         SettingsSync.pullAtLaunch()

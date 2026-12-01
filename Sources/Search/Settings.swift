@@ -17,7 +17,7 @@ struct SettingsPanel: View {
     @State private var page: Page = Page(rawValue: Store.settings.string(forKey: "settings.page") ?? "") ?? .general
 
     enum Page: String, CaseIterable, Identifiable {
-        case general, customization, tabs, shortcuts, extensions, passwords, downloads, translation, privacy, about
+        case general, customization, tabs, shortcuts, extensions, passwords, downloads, translation, vpn, privacy, about
         var id: String { rawValue }
         var title: String {
             switch self {
@@ -29,6 +29,7 @@ struct SettingsPanel: View {
             case .passwords: return "Passwords"
             case .downloads: return "Downloads"
             case .translation: return "Translation"
+            case .vpn: return "VPN"
             case .privacy: return "Privacy"
             case .about: return "About"
             }
@@ -43,6 +44,7 @@ struct SettingsPanel: View {
             case .passwords: return "key"
             case .downloads: return "arrow.down.circle"
             case .translation: return "character.bubble"
+            case .vpn: return "bolt.shield"
             case .privacy: return "hand.raised"
             case .about: return "info.circle"
             }
@@ -151,6 +153,7 @@ struct SettingsPanel: View {
                     case .passwords: passwords
                     case .downloads: downloads
                     case .translation: TranslationSettings()
+                    case .vpn: VpnSettings()
                     case .privacy: privacy
                     case .about: about
                     }
@@ -354,6 +357,13 @@ struct SettingsPanel: View {
                     Switch(on: Binding(
                         get: { prefs.newTabInFoot },
                         set: { on in withAnimation(Motion.glide) { prefs.newTabInFoot = on } }
+                    ))
+                }
+                Rule()
+                Line("Tab groups", "Group, beside Clear in the sidebar, gathers the tabs of each site that aren't pinned under a line of their own. Off puts them back among the others") {
+                    Switch(on: Binding(
+                        get: { prefs.tabGroups },
+                        set: { on in withAnimation(Motion.settle) { prefs.tabGroups = on } }
                     ))
                 }
             }

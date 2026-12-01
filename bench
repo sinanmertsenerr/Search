@@ -36,8 +36,14 @@
     ./bench ext-answer yes|no|ask      test run: answer extensions' questions without asking; lists what was asked
     ./bench ext-enable ID on|off       switch an extension on or off
     ./bench ext-remove ID
+    ./bench vpn [state|on|off|measure|forget|import PATH|panel PATH]
+                                       the VPN: its state, what went through it and to which sites; on/off,
+                                       forget the server, or import a client.yaml and save it (test run);
+                                       measure the exit IP and latency; the panel drawn to a PNG
     ./bench strip PATH [WIDTH]         the row of tabs across the top, drawn off screen to a PNG
     ./bench column PATH [HEIGHT]       the column of tabs, drawn off screen to a PNG
+    ./bench groups [state|group|clear|new|reopen|switch on|off|fold NAME|ungroup NAME|close NAME|undo|rename NAME TO|press N [CLICKS]|where N|drag X Y X Y]
+                                       test run: the tabs' groups, and what the column's controls do to them
     ./bench ghosts PATH                the recently closed list from the door beside reload, drawn to a PNG
     ./bench print state|cancel|pdf     test run: whether a print sheet is up, the sizes of it and a sheet over it,
                                        and the last print (from a frame or the page); cancel puts the sheet away,
@@ -83,9 +89,10 @@
     ./bench field TEXT [type] [go]     test run: TEXT pasted into the address field (type: a key at a time),
                                        each timed until the window has caught up; go: then Return, timed
                                        until the page is loading
-    ./bench pull DX [STEPS] [MS] [ZOOM]
+    ./bench pull DX [STEPS] [MS] [ZOOM] [DY] [GLIDE]
                                        test run: two fingers DX points sideways over the page (back is +),
-                                       pinched to ZOOM first — where it went
+                                       pinched to ZOOM first (0: not), drifting DY up or down on the way,
+                                       then GLIDE momentum events after they lift — where it went
     ./bench keyeq CHARS CODE [shift]   test run: ⌘CHARS pressed while the page has the keyboard — who took it
     ./bench find [TEXT [type] | next|previous [N] | close]
                                        test run: Find on Page in the tab in front — TEXT put in its field
@@ -255,6 +262,14 @@ def main(argv):
         if len(args) not in (2, 3): sys.exit("usage: bench resize WIDTH HEIGHT [STEPS]")
         request["width"], request["height"] = float(args[0]), float(args[1])
         if len(args) == 3: request["steps"] = int(args[2])
+    elif verb == "vpn":
+        if args and args[0] in ("panel", "import"):
+            if len(args) != 2: sys.exit(f"usage: bench vpn {args[0]} PATH")
+            request["what"], request["path"] = args[0], os.path.abspath(args[1])
+        elif len(args) > 1 or (args and args[0] not in ("state", "on", "off", "measure", "forget")):
+            sys.exit("usage: bench vpn [state|on|off|measure|forget|import PATH|panel PATH]")
+        elif args:
+            request["what"] = args[0]
     elif verb == "strip":
         if not 1 <= len(args) <= 2: sys.exit("usage: bench strip PATH [WIDTH]")
         request["path"] = os.path.abspath(args[0])
@@ -335,6 +350,19 @@ def main(argv):
         if args == ["clear"]: request["how"] = "clear"
         elif len(args) == 2 and args[1] in ("essential", "line", "none", "close"): request["id"], request["how"] = args
         else: sys.exit("usage: bench pin ID essential|line|none|close, or bench pin clear")
+    elif verb == "groups":
+        if args: request["how"] = args[0]
+        if args[:1] and args[0] in ("fold", "ungroup", "close", "rename", "switch"):
+            if len(args) < 2: sys.exit("usage: bench groups " + args[0] + " NAME")
+            request["name"] = args[1]
+            if args[0] == "rename": request["to"] = args[2] if len(args) > 2 else ""
+        elif args[:1] and args[0] in ("press", "where"):
+            request["index"] = int(args[1]) if len(args) > 1 else 0
+            if len(args) > 2: request["clicks"] = int(args[2])
+        elif args[:1] == ["drag"]:
+            if len(args) not in (5, 6): sys.exit("usage: bench groups drag X Y X Y [STEPS]")
+            if len(args) == 6: request["steps"] = int(args[5])
+            request["from"], request["to"] = [float(args[1]), float(args[2])], [float(args[3]), float(args[4])]
     elif verb == "leave":
         if args not in ([], ["stay"], ["go"]): sys.exit("usage: bench leave [stay|go]")
         if args: request["action"] = args[0]
@@ -375,11 +403,13 @@ def main(argv):
         if len(args) != 1: sys.exit("usage: bench peek URL|close")
         request["url"] = args[0]
     elif verb == "pull":
-        if len(args) not in (1, 2, 3, 4): sys.exit("usage: bench pull DX [STEPS] [MS] [ZOOM]")
+        if len(args) not in range(1, 7): sys.exit("usage: bench pull DX [STEPS] [MS] [ZOOM] [DY] [GLIDE]")
         request["dx"] = float(args[0])
         if len(args) > 1: request["steps"] = int(args[1])
         if len(args) > 2: request["ms"] = float(args[2])
-        if len(args) > 3: request["zoom"] = float(args[3])
+        if len(args) > 3 and float(args[3]) > 0: request["zoom"] = float(args[3])
+        if len(args) > 4: request["dy"] = float(args[4])
+        if len(args) > 5: request["glide"] = int(args[5])
     elif verb == "downloads":
         if not args: pass
         elif args[0] == "fetch" and len(args) == 3: request["action"], request["id"], request["url"] = args
