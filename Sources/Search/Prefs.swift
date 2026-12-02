@@ -23,16 +23,16 @@ enum Glyph: String, CaseIterable, Identifiable {
     }
 }
 
-/// How far Claude reaches in Search, over the local socket (see Agent.swift
+/// How far AI agents reach in Search, over the local socket (see Agent.swift
 /// and Bench.swift). One setting, from nothing to your own tabs, each level
 /// everything the one below it allows and more.
 enum ClaudeAccess: Int, CaseIterable, Identifiable, Comparable {
-    /// The socket is closed: neither Claude nor ./bench gets in.
+    /// The socket is closed: neither agents nor ./bench get in.
     case off = 0
-    /// Tabs of Claude's own, signed in as nobody: a store of their own that
-    /// Claude signs in to itself, and no extension in them.
+    /// Tabs of the agent's own, signed in as nobody: a store of their own that
+    /// agents sign in to themselves, and no extension in them.
     case own = 1
-    /// Tabs of Claude's own, signed in wherever you are.
+    /// Tabs of the agent's own, signed in wherever you are.
     case signedIn = 2
     /// Your tabs as well — never a private one or an extension's page — and
     /// the clipboard.
@@ -55,17 +55,17 @@ enum ClaudeAccess: Int, CaseIterable, Identifiable, Comparable {
         }
     }
 
-    /// What it lets Claude do, under the setting.
+    /// What it lets AI agents do, under the setting.
     var detail: String {
         switch self {
         case .off:
-            return "Claude Code, through mcp/search_mcp.py, can open tabs here and read, click and type in them. Also opens the socket ./bench uses"
+            return "Claude Code, Gemini, Antigravity and gweb can open tabs here and read, click and type in them. Also opens the socket ./bench uses"
         case .own:
-            return "Lowest risk. Claude works only in tabs it opens, with a flask on them — signed in to nothing of yours, with no extensions, and it can't see your tabs"
+            return "Lowest risk. Agents work only in tabs they open, with a flask on them — signed in to nothing of yours, with no extensions, and they can't see your tabs"
         case .signedIn:
-            return "Claude's own tabs share your sign-ins: what you are signed in to, it is too. It still can't see or use your tabs"
+            return "Agent tabs share your sign-ins: what you are signed in to, they are too. They still can't see or use your tabs"
         case .yours:
-            return "Highest risk. Claude can also read, click and type in the tab in front and your other tabs, bring a tab forward, and copy and paste through your clipboard — never in a private tab or an extension's page"
+            return "Highest risk. Agents can also read, click and type in the tab in front and your other tabs, bring a tab forward, and copy and paste through your clipboard — never in a private tab or an extension's page"
         }
     }
 }

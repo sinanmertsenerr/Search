@@ -205,6 +205,7 @@ class TestNormalizeStep(unittest.TestCase):
             "focus": {"do": "focus", "ref": "r3"},
             "drag": {"do": "drag", "ref": "r1", "to_ref": "r2"},
             "shot": {"do": "shot", "scale": 0.5},
+            "capture": {"do": "capture", "annotate": True},
             "console": {"do": "console", "onlyErrors": True},
             "network": {"do": "network", "onlyFailed": True},
             "resize": {"do": "resize", "width": 800, "height": 600},
@@ -217,8 +218,7 @@ class TestNormalizeStep(unittest.TestCase):
         for verb, step in samples.items():
             norm = normalize_step(step)
             self.assertEqual(norm["_verb"], verb)
-            expected_do = "sleep" if verb == "sleep" else f"a.{verb}"
-            self.assertEqual(norm["do"], expected_do)
+            self.assertEqual(norm["do"], f"a.{verb}")
 
     def test_aliases_and_wire_translations(self) -> None:
         self.assertEqual(normalize_step({"do": "goto", "url": "https://a.test"})["do"], "a.navigate")
@@ -256,12 +256,14 @@ class TestNormalizeStep(unittest.TestCase):
 
     def test_sleep_vs_wait_distinction(self) -> None:
         s1 = normalize_step({"do": "sleep", "seconds": 0.2})
-        self.assertEqual(s1["do"], "sleep")
+        self.assertEqual(s1["do"], "a.sleep")
+        self.assertEqual(s1["_verb"], "sleep")
         self.assertEqual(s1["seconds"], 0.2)
 
-        # wait with only duration/seconds -> local sleep
+        # wait with only duration/seconds -> a.sleep
         s2 = normalize_step({"do": "wait", "seconds": 0.5})
-        self.assertEqual(s2["do"], "sleep")
+        self.assertEqual(s2["do"], "a.sleep")
+        self.assertEqual(s2["_verb"], "sleep")
         self.assertEqual(s2["seconds"], 0.5)
 
         # wait with selector/text/idle/load -> native a.wait
@@ -510,9 +512,8 @@ class TestExecuteBatch(unittest.TestCase):
             self.assertIn('value="search term"', res["text"])
 
     def test_open_tab_id_carry_over_and_mid_batch_sleep(self) -> None:
-        with MockSearchServer(propagate_batch_open=False) as srv:
-            # Verify client carry-over works even against legacy servers where a.batch doesn't propagate a.open id
-            self.assertFalse(srv.propagate_batch_open)
+        # 1. Modern server: [open, fill, sleep, js, read] coalesces into ONE single a.batch call!
+        with MockSearchServer() as srv:
             client = SearchClient(socket_path=srv.socket_path, auto_launch=False)
             srv.clear_requests()
 
@@ -529,15 +530,39 @@ class TestExecuteBatch(unittest.TestCase):
             elapsed = time.monotonic() - t0
             self.assertTrue(res["ok"])
             self.assertGreaterEqual(elapsed, 0.025)
-            self.assertIn("https://carry.test/form", res["text"])
+            self.assertEqual(res["results"][3]["result"]["value"], "https://carry.test/form")
             self.assertIn('value="carried"', res["text"])
             self.assertIsNotNone(res["tab_id"])
-            # Local sleep must never be sent over socket
-            wire_verbs = [r["do"] for r in srv.requests]
-            self.assertNotIn("sleep", wire_verbs)
-            self.assertNotIn("a.sleep", wire_verbs)
-            # js + read after sleep should coalesce into a single a.batch
-            self.assertEqual(wire_verbs, ["a.open", "a.fill", "a.batch"])
+            self.assertEqual([r["do"] for r in srv.requests], ["a.batch"])
+            # User front tab must NOT have been mutated
+            user_tab = srv.get_tab("user0001")
+            assert user_tab is not None
+            self.assertEqual(user_tab.find_element(ref="r3").value, "")  # type: ignore[union-attr]
+            client.close_pool()
+
+        # 2. Legacy server (no open carry-over & no a.sleep): transparently falls back to chunked execution!
+        with MockSearchServer(propagate_batch_open=False, supports_batch_sleep=False, yours=False) as srv:
+            self.assertFalse(srv.propagate_batch_open)
+            client = SearchClient(socket_path=srv.socket_path, auto_launch=False)
+            srv.clear_requests()
+
+            t0 = time.monotonic()
+            res = client.execute_batch(
+                [
+                    {"do": "open", "url": "https://legacy-carry.test/form"},
+                    {"do": "fill", "ref": "r3", "value": "legacy-val"},
+                    {"do": "sleep", "seconds": 0.03},
+                    {"do": "js", "code": "location.href"},
+                    {"do": "read"},
+                ]
+            )
+            elapsed = time.monotonic() - t0
+            self.assertTrue(res["ok"], res)
+            self.assertGreaterEqual(elapsed, 0.025)
+            self.assertEqual(res["results"][3]["result"]["value"], "https://legacy-carry.test/form")
+            self.assertIn('value="legacy-val"', res["text"])
+            self.assertIsNotNone(res["tab_id"])
+            client.close_pool()
 
     def test_open_close_pattern_cleans_up_in_finally_on_error(self) -> None:
         with MockSearchServer() as srv:
@@ -1096,6 +1121,314 @@ class TestAuditFixRegressions(unittest.TestCase):
             self.assertEqual([r["url"] for r in res12["results"]], urls12)
             self.assertGreaterEqual(srv.max_concurrent, 8, f"expected >=8 concurrent opens, got {srv.max_concurrent}")
             self.assertEqual(len(srv.tabs), base_tabs)
+
+
+class TestContractV2AndP0Fixes(unittest.TestCase):
+    def test_keepalive_connection_reuse_and_oneshot_fallback(self) -> None:
+        # 1. Persistent keepalive reuses a single AF_UNIX connection across sequential requests
+        with MockSearchServer(supports_keepalive=True) as srv:
+            client = SearchClient(socket_path=srv.socket_path, auto_launch=False, keepalive=True)
+            try:
+                for _ in range(5):
+                    tabs = client.tabs()
+                    self.assertIn("tabs", tabs)
+                    self.assertNotIn("req_id", tabs)
+                self.assertEqual(srv.total_connections, 1)
+            finally:
+                client.close_pool()
+
+        # 2. Legacy one-shot server (closes after every reply) transparently reconnects with zero errors
+        with MockSearchServer(supports_keepalive=False) as srv:
+            client = SearchClient(socket_path=srv.socket_path, auto_launch=False, keepalive=True)
+            try:
+                for _ in range(4):
+                    tabs = client.tabs()
+                    self.assertIn("tabs", tabs)
+                self.assertGreaterEqual(srv.total_connections, 4)
+            finally:
+                client.close_pool()
+
+    def test_abort_request_closes_inflight_socket_immediately(self) -> None:
+        with MockSearchServer() as srv:
+            srv.set_delay("a.read", 2.0)
+            client = SearchClient(socket_path=srv.socket_path, auto_launch=False, timeout=5.0)
+            try:
+                err_holder: list[BaseException] = []
+
+                def _run() -> None:
+                    try:
+                        client.read(cancel_key="abort-me-1")
+                    except BaseException as exc:
+                        err_holder.append(exc)
+
+                t0 = time.monotonic()
+                worker = threading.Thread(target=_run)
+                worker.start()
+                time.sleep(0.06)
+                self.assertTrue(client.abort_request("abort-me-1"))
+                worker.join(timeout=1.0)
+                elapsed = time.monotonic() - t0
+                self.assertFalse(worker.is_alive())
+                self.assertLess(elapsed, 0.5)
+                self.assertEqual(len(err_holder), 1)
+                self.assertIsInstance(err_holder[0], Refused)
+                self.assertIn("cancelled", str(err_holder[0]).lower())
+            finally:
+                client.close_pool()
+
+    def test_snapshot_cache_isolation_footer_handling_and_browse_seeding(self) -> None:
+        with MockSearchServer() as srv:
+            client = SearchClient(socket_path=srv.socket_path, auto_launch=False)
+            try:
+                # read() without tab_id must NOT hijack client.current_tab!
+                self.assertIsNone(client.current_tab)
+                client.read()
+                self.assertIsNone(client.current_tab)
+
+                # Separate filter & viewport_only baselines must never poison each other
+                tid = client.open("https://iso.test/")["id"]
+                full_r = client.read(tab_id=tid, viewport_only=False)
+                self.assertIn("(offscreen)", full_r["page"])
+                vp_r = client.read(tab_id=tid, viewport_only=True)
+                self.assertNotIn("(offscreen)", vp_r["page"])
+                self.assertIn("offscreen elements omitted", vp_r["page"])
+                all_r = client.read(tab_id=tid, filter="all")
+                self.assertIn("[r8] img", all_r["page"])
+
+                # Diffs on each variant must report unchanged (no footer or cross-variant poisoning!)
+                d_full = client.read(tab_id=tid, viewport_only=False, diff=True)
+                self.assertTrue(d_full["diff"]["is_diff"])
+                self.assertFalse(d_full["diff"]["changed"])
+                d_vp = client.read(tab_id=tid, viewport_only=True, diff=True)
+                self.assertTrue(d_vp["diff"]["is_diff"])
+                self.assertFalse(d_vp["diff"]["changed"])
+                d_all = client.read(tab_id=tid, filter="all", diff=True)
+                self.assertTrue(d_all["diff"]["is_diff"])
+                self.assertFalse(d_all["diff"]["changed"])
+
+                # browse(urls=[...], keep_open=True) seeds snapshot cache for every kept tab
+                multi_res = client.browse(
+                    urls=["https://iso.test/a", "https://iso.test/b"],
+                    mode="read",
+                    keep_open=True,
+                )
+                self.assertTrue(multi_res["ok"])
+                for item in multi_res["results"]:
+                    mtid = item["tab_id"]
+                    self.assertIsNotNone(mtid)
+                    md = client.read(tab_id=mtid, diff=True)
+                    self.assertTrue(md["diff"]["is_diff"])
+                    self.assertFalse(md["diff"]["changed"])
+                    client.close(mtid)
+                client.close(tid)
+            finally:
+                client.close_pool()
+
+    def test_contract_v2_semantic_norm_optional_observe_capture_reader_and_spill(self) -> None:
+        with MockSearchServer() as srv:
+            client = SearchClient(socket_path=srv.socket_path, auto_launch=False)
+            try:
+                tid = client.open("https://v2.test/app")["id"]
+                # Add a second button with similar label to verify role/nth disambiguation
+                srv.add_element(tid, role="button", name="Submit Order", x=520, y=260)
+
+                # Semantic match + role + optional banner skip + observe + norm coords in 1 batch
+                batch = client.execute_batch(
+                    [
+                        {"do": "click", "match": "Nonexistent Cookie Banner", "optional": True},
+                        {"do": "fill", "match": "Search", "role": "textbox", "value": "webkit"},
+                        {"do": "click", "match": "Submit", "role": "button", "exact": True},
+                        {"do": "click", "norm": [500, 300]},
+                        {"do": "wait", "url": "v2.test"},
+                        {"do": "wait", "text": "DefinitelyAbsent", "gone": True},
+                    ],
+                    tab_id=tid,
+                    observe="viewport",
+                )
+                self.assertTrue(batch["ok"], batch)
+                self.assertTrue(batch["results"][0]["result"].get("skipped"))
+                self.assertIn("observation", batch)
+                self.assertIn('value="webkit"', batch["text"])
+
+                # Ambiguous substring match without exact/nth produces helpful candidate error
+                srv.add_element(tid, role="button", name="Submit Draft", x=520, y=300)
+                with self.assertRaisesRegex(Refused, "ambiguous match"):
+                    client.click(tab_id=tid, match="Subm", role="button")
+
+                # Native reader mode & native a.capture + legacy a.capture fallback
+                rd = client.text(tab_id=tid, mode="reader")
+                self.assertEqual(rd.get("mode"), "reader")
+                self.assertTrue(rd["text"].startswith("# "))
+
+                cap = client.capture(tab_id=tid, annotate=True)
+                self.assertTrue(cap.get("annotated"))
+                self.assertIn("page", cap)
+                self.assertTrue(cap.get("jpeg"))
+
+                srv.supports_capture = False
+                cap_fb = client.capture(tab_id=tid, annotate=True)
+                self.assertIn("page", cap_fb)
+                self.assertTrue(cap_fb.get("jpeg"))
+
+                # Batch with shot preserves images list; batch with open + output=last includes tabId header
+                b_img = client.execute_batch(
+                    [
+                        {"do": "open", "url": "https://v2.test/shot"},
+                        {"do": "shot", "scale": 0.5},
+                    ],
+                    output="last",
+                )
+                self.assertTrue(b_img["ok"])
+                self.assertEqual(len(b_img["images"]), 1)
+                self.assertIn(f"tabId: {b_img['tab_id']}", b_img["text"])
+                client.close(b_img["tab_id"])
+                client.close(tid)
+            finally:
+                client.close_pool()
+
+        # Step 0 navigate(url) auto-open fallback when access < "Your tabs too"
+        with MockSearchServer(yours=False) as srv:
+            client = SearchClient(socket_path=srv.socket_path, auto_launch=False)
+            try:
+                res = client.execute_batch(
+                    [
+                        {"do": "navigate", "url": "https://auto-open.test/"},
+                        {"do": "read"},
+                    ],
+                    auto_close=True,
+                )
+                self.assertTrue(res["ok"], res)
+                self.assertIn("auto-open.test", res["text"])
+                self.assertEqual(len(srv.tabs), 1)  # autoClosed cleanly
+            finally:
+                client.close_pool()
+
+        # Shared spill_output creates 0600 file with head/tail preview
+        big = "\n".join(f"line {i:04d} payload" for i in range(2500))
+        rendered, spill_path = sc.spill_output(big, threshold=2000)
+        self.assertIsNotNone(spill_path)
+        assert spill_path is not None
+        try:
+            mode = stat.S_IMODE(os.stat(spill_path).st_mode)
+            self.assertEqual(mode, 0o600)
+            self.assertIn(spill_path, rendered)
+            self.assertIn("line 0000", rendered)
+            self.assertIn("line 2499", rendered)
+        finally:
+            os.unlink(spill_path)
+
+    def test_legacy_bench_script_newline_framing_and_timeout(self) -> None:
+        import subprocess
+
+        repo_root = os.path.dirname(_MCP_DIR)
+        bench_script = os.path.join(repo_root, "bench")
+        with tempfile.TemporaryDirectory(prefix="smcp-bn-", dir="/tmp") as td:
+            sock_path = os.path.join(td, "bench.sock")
+            srv_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv_sock.bind(sock_path)
+            srv_sock.listen(4)
+            stop_evt = threading.Event()
+            mode_flag = ["hold_open"]
+
+            def _serve() -> None:
+                srv_sock.settimeout(0.2)
+                while not stop_evt.is_set():
+                    try:
+                        conn, _ = srv_sock.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    try:
+                        conn.recv(4096)
+                        if mode_flag[0] == "hold_open":
+                            conn.sendall(b'{"tabs":[]}\n')
+                            # Keep socket open for 1.5s without EOF — bench must break immediately on \n!
+                            stop_evt.wait(1.5)
+                        else:
+                            # Stall silently to exercise SEARCH_BENCH_TIMEOUT
+                            stop_evt.wait(1.5)
+                    except OSError:
+                        pass
+                    finally:
+                        conn.close()
+
+            th = threading.Thread(target=_serve, daemon=True)
+            th.start()
+            try:
+                # 1. Immediate newline return without waiting for peer EOF
+                env = dict(os.environ)
+                env["SEARCH_SOCKET"] = sock_path
+                t0 = time.monotonic()
+                proc = subprocess.run(
+                    [sys.executable, bench_script, "tabs"],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=5,
+                )
+                elapsed = time.monotonic() - t0
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertLess(elapsed, 0.8, f"bench waited for EOF ({elapsed:.2f}s)")
+
+                # 2. Bounded timeout when server stalls
+                mode_flag[0] = "stall"
+                env["SEARCH_BENCH_TIMEOUT"] = "0.2"
+                t1 = time.monotonic()
+                proc2 = subprocess.run(
+                    [sys.executable, bench_script, "tabs"],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=5,
+                )
+                elapsed2 = time.monotonic() - t1
+                self.assertNotEqual(proc2.returncode, 0)
+                self.assertLess(elapsed2, 1.0)
+                self.assertIn("within 0.2s", proc2.stderr.lower())
+            finally:
+                stop_evt.set()
+                srv_sock.close()
+                th.join(timeout=2.0)
+
+    def test_format_answer_int_dialogs_and_webp_base64_key(self) -> None:
+        # Regression: Agent.swift a.read returns "dialogs": <int> counter (must NOT crash _format_decorations!)
+        rendered_int = sc.format_answer(
+            "a.read",
+            {"page": "Page — https://dlg.test/\n[r1] button \"OK\"", "dialogs": 2, "errors": 1, "opened": 0},
+        )
+        self.assertIn("Page — https://dlg.test/", rendered_int)
+        self.assertIn("dialogs: 2", rendered_int)
+
+        # Zero int dialogs should not emit decoration
+        rendered_zero = sc.format_answer("a.read", {"page": "Clean — https://dlg.test/", "dialogs": 0})
+        self.assertEqual(rendered_zero, "Clean — https://dlg.test/")
+
+        # List form dialogs still formats full entries
+        rendered_list = sc.format_answer(
+            "a.click",
+            {"ok": True, "dialogs": [{"kind": "alert", "message": "Saved!", "accepted": True}]},
+        )
+        self.assertIn("the page asked (alert): Saved! — accepted", rendered_list)
+
+        # WebP base64 key parity across format_answer, format_observation, and shot(format="webp")
+        webp_reply = {"webp": mock_server.FAKE_JPEG_B64, "width": 640, "height": 400, "format": "webp"}
+        self.assertIn("640×400 webp", sc.format_answer("a.shot", webp_reply))
+        self.assertIn("640×400 webp", sc.format_observation(webp_reply))
+        with MockSearchServer() as srv:
+            client = SearchClient(socket_path=srv.socket_path, auto_launch=False)
+            try:
+                tid = client.open("https://webp.test/")["id"]
+                srv.queue_dialog(tid, kind="alert", message="Hello")
+                rd = client.read(tab_id=tid)
+                self.assertEqual(rd.get("dialogs"), 1)
+                self.assertIn("dialogs: 1", sc.format_answer("a.read", rd))
+                sh = client.shot(tab_id=tid, format="webp")
+                self.assertIn("webp", sh)
+                self.assertIn("webp", sc.format_answer("a.shot", sh))
+                client.close(tid)
+            finally:
+                client.close_pool()
 
 
 if __name__ == "__main__":

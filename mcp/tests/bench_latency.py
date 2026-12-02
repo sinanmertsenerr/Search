@@ -293,8 +293,10 @@ def run_mock_benchmark(seq_iters: int = 50, cli_iters: int = 15) -> Dict[str, An
         }
 
         # 3. Payload bytes & estimated token savings (schema, 5-step workflow, diff, screenshot)
-        schema_bytes = len(json.dumps(search_mcp.TOOLS, separators=(",", ":")).encode("utf-8"))
+        schema_bytes = len(json.dumps(search_mcp.FULL_TOOLS, separators=(",", ":")).encode("utf-8"))
+        gemini_schema_bytes = len(json.dumps(search_mcp.GEMINI_TOOLS, separators=(",", ":")).encode("utf-8"))
         instructions_chars = len(search_mcp.INSTRUCTIONS)
+        gemini_instructions_chars = len(search_mcp.GEMINI_INSTRUCTIONS)
 
         with _WarmMcp(srv.socket_path, srv.temp_dir) as mcp:
             def _call_bytes(name: str, arguments: Dict[str, Any], mid: int) -> Tuple[int, str]:
@@ -351,7 +353,10 @@ def run_mock_benchmark(seq_iters: int = 50, cli_iters: int = 15) -> Dict[str, An
         results["payloads"] = {
             "schema_bytes": schema_bytes,
             "schema_est_tokens": _est_tokens(schema_bytes),
+            "gemini_schema_bytes": gemini_schema_bytes,
+            "gemini_schema_est_tokens": _est_tokens(gemini_schema_bytes),
             "instructions_chars": instructions_chars,
+            "gemini_instructions_chars": gemini_instructions_chars,
             "granular_5step_bytes": granular_5step_bytes,
             "batch_compact_bytes": batch_compact_bytes,
             "batch_last_bytes": batch_last_bytes,
@@ -380,7 +385,8 @@ def evaluate_gates(metrics: Dict[str, Any]) -> List[Tuple[str, bool, str]]:
         ("8x MCP max_concurrent >= 4", conc["mcp_max_concurrent"] >= 4, f"{conc['mcp_max_concurrent']}"),
         ("8-URL browse speedup >= 3.0x", conc["browse_8urls_speedup"] >= 3.0, f"{conc['browse_8urls_speedup']}x"),
         ("8-URL browse max_concurrent >= 4", conc["browse_max_concurrent"] >= 4, f"{conc['browse_max_concurrent']}"),
-        ("tools/list schema <= 12,000 B", pay["schema_bytes"] <= 12_000, f"{pay['schema_bytes']} B"),
+        ("gemini tools/list schema <= 6,000 B", pay["gemini_schema_bytes"] <= 6_000, f"{pay['gemini_schema_bytes']} B"),
+        ("full tools/list schema <= 15,000 B", pay["schema_bytes"] <= 15_000, f"{pay['schema_bytes']} B"),
         ("instructions <= 600 chars", pay["instructions_chars"] <= 600, f"{pay['instructions_chars']} chars"),
         ("batch(last) savings >= 70%", pay["batch_last_savings_pct"] >= 70.0, f"{pay['batch_last_savings_pct']}%"),
         ("read_page(diff) savings >= 70%", pay["read_diff_savings_pct"] >= 70.0, f"{pay['read_diff_savings_pct']}%"),
@@ -426,8 +432,12 @@ def run_live_ephemeral_tabs() -> Dict[str, Any]:
     """Live ephemeral `data:text/html` single + 4-URL parallel browse with guaranteed cleanup."""
     client = sc.SearchClient(auto_launch=False)
     before = len(client.tabs().get("tabs") or [])
+    import base64
     urls = [
-        f"data:text/html,<title>Bench{i}</title><h1>Page {i}</h1><button>Go {i}</button>"
+        "data:text/html;base64,"
+        + base64.b64encode(
+            f"<title>Bench{i}</title><h1>Page {i}</h1><button>Go {i}</button>".encode("utf-8")
+        ).decode("ascii")
         for i in range(4)
     ]
     t0 = time.perf_counter()

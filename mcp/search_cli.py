@@ -16,7 +16,6 @@ import os
 import re
 import stat
 import sys
-import tempfile
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -29,10 +28,10 @@ else:
     import search_client as sc  # type: ignore[no-redef]
 
 
-DEFAULT_SPILL_THRESHOLD = 24_000
+DEFAULT_SPILL_THRESHOLD = sc.DEFAULT_SPILL_THRESHOLD
 MAX_STORED_SNAPSHOTS = 20
 
-_HEX_PREFIX_RE = re.compile(r"^[0-9a-fA-F]{6,12}$")
+_HEX_UUID_PREFIX_RE = re.compile(r"^[0-9a-fA-F]{8,12}$")
 _UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
@@ -242,6 +241,8 @@ def save_state(path: str, state: Dict[str, Any]) -> None:
         "tab_id": state.get("tab_id"),
         "snapshots": snaps,
     }
+    import tempfile
+
     tmp_path: Optional[str] = None
     try:
         fd, tmp_path = tempfile.mkstemp(prefix=".sweb-state-", suffix=".tmp", dir=parent)
@@ -280,14 +281,28 @@ def _sync_state_from_client(client: sc.SearchClient, state: Dict[str, Any]) -> N
     state["snapshots"] = snaps
 
 
-def _seed_snapshot(client: sc.SearchClient, tab_id: Optional[str], page_text: str) -> None:
+def _seed_snapshot(
+    client: sc.SearchClient,
+    tab_id: Optional[str],
+    page_text: str,
+    *,
+    filter_name: str = "interactive",
+    viewport_only: bool = False,
+    selector: str = "",
+) -> None:
     """Seed SnapshotCache baseline from a non-diff `read` so the next `--diff` works."""
     if not page_text:
         return
     url, _, elem_lines = sc.parse_read_page(page_text)
     key = str(tab_id or client.current_tab or "__default__")
-    with client.snapshots._lock:
-        client.snapshots._entries[key] = (url, list(elem_lines))
+    client.snapshots.seed(
+        key,
+        url,
+        elem_lines,
+        filter_name=filter_name,
+        viewport_only=viewport_only,
+        selector=selector,
+    )
 
 
 # MARK: - Pull-Model Spill-to-Disk
@@ -295,71 +310,35 @@ def _seed_snapshot(client: sc.SearchClient, tab_id: Optional[str], page_text: st
 
 def spill_output(text: str, threshold: int = DEFAULT_SPILL_THRESHOLD) -> Tuple[str, Optional[str]]:
     """Spill oversized text to `/tmp/sweb-out-<pid>-<ts>.txt` (0600) and return summary."""
-    if threshold <= 0 or len(text) <= threshold:
-        return text, None
-
-    ts = int(time.time() * 1000)
-    pid = os.getpid()
-    path: Optional[str] = None
-    for attempt in range(100):
-        suffix = "" if attempt == 0 else f"-{attempt}"
-        candidate = f"/tmp/sweb-out-{pid}-{ts}{suffix}.txt"
-        try:
-            fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            continue
-        try:
-            os.fchmod(fd, 0o600)
-        except OSError:
-            pass
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
-        path = candidate
-        break
-
-    if path is None:
-        return text, None
-
-    lines = text.splitlines()
-    total_chars = len(text)
-    total_lines = len(lines)
-    head_budget = min(1200, max(120, threshold // 4))
-    tail_budget = min(600, max(80, threshold // 8))
-
-    head_preview = text[:head_budget].rstrip()
-    tail_preview = text[-tail_budget:].lstrip() if total_chars > head_budget + tail_budget else ""
-    omitted = max(0, total_chars - len(head_preview) - len(tail_preview))
-
-    parts = [
-        f"[output spilled to {path} — {total_chars} chars, {total_lines} lines (threshold {threshold})]",
-        "--- head ---",
-        head_preview,
-    ]
-    if tail_preview:
-        parts.extend([
-            f"--- ... {omitted} chars omitted (read or grep {path}) ... ---",
-            "--- tail ---",
-            tail_preview,
-        ])
-    return "\n".join(parts), path
+    return sc.spill_output(text, threshold=threshold, prefix="sweb-out-")
 
 
 # MARK: - Argument Disambiguation Helpers
 
 
 def _looks_like_tab_id(token: str, state: Dict[str, Any]) -> bool:
-    """Heuristically distinguish an explicit tab ID from a query/code/path token."""
+    """Heuristically distinguish an explicit tab ID from a query/code/path token.
+
+    NEVER treats bare integers (like `1`, `404`, `2026`) or plain words as tab IDs:
+    matches only known session tab IDs, full UUIDs, mock tab IDs, or 8-12 char hex
+    UUID prefixes containing BOTH digits and hex letters (a-f).
+    """
     if not token:
         return False
-    if token == state.get("tab_id") or token in (state.get("snapshots") or {}):
+    if token == state.get("tab_id"):
         return True
-    if token.isdigit():
+    snaps = state.get("snapshots") or {}
+    if token in snaps or any(k.startswith(f"{token}|") for k in snaps):
         return True
     if _UUID_RE.fullmatch(token):
         return True
-    if _HEX_PREFIX_RE.fullmatch(token) and any(c.isdigit() for c in token):
-        return True
     if _MOCK_TAB_RE.fullmatch(token):
+        return True
+    if (
+        _HEX_UUID_PREFIX_RE.fullmatch(token)
+        and any(c.isdigit() for c in token)
+        and any(c in "abcdefABCDEF" for c in token)
+    ):
         return True
     return False
 
@@ -431,6 +410,8 @@ def _resolve_browse_mode(args: argparse.Namespace) -> Tuple[str, Optional[str]]:
         chosen.append("read")
     if getattr(args, "text", False):
         chosen.append("text")
+    if getattr(args, "reader", False):
+        chosen.append("reader")
     if getattr(args, "js", None) is not None:
         chosen.append("js")
     if getattr(args, "audit", False):
@@ -441,8 +422,10 @@ def _resolve_browse_mode(args: argparse.Namespace) -> Tuple[str, Optional[str]]:
     return mode, getattr(args, "js", None)
 
 
-def _auto_shot_path() -> str:
-    fd, path = tempfile.mkstemp(prefix="sweb-shot-", suffix=".jpg", dir=tempfile.gettempdir())
+def _auto_shot_path(suffix: str = ".jpg") -> str:
+    import tempfile
+
+    fd, path = tempfile.mkstemp(prefix="sweb-shot-", suffix=suffix, dir=tempfile.gettempdir())
     try:
         try:
             os.fchmod(fd, 0o600)
@@ -480,6 +463,9 @@ def _emit(
 def _cmd_fetch(client: sc.SearchClient, args: argparse.Namespace, state: Dict[str, Any]) -> Tuple[Any, str, int]:
     mode, js_code = _resolve_browse_mode(args)
     wait = _build_wait_spec(args)
+    filt = "all" if args.all else "interactive"
+    vp = bool(args.viewport or getattr(args, "compact", False))
+    coords = False if (getattr(args, "no_coords", False) or getattr(args, "compact", False)) else None
     res = client.browse(
         url=args.url,
         mode=mode,
@@ -488,16 +474,18 @@ def _cmd_fetch(client: sc.SearchClient, args: argparse.Namespace, state: Dict[st
         keep_open=args.keep_open,
         private=args.private,
         mobile=args.mobile,
-        filter="all" if args.all else "interactive",
+        filter=filt,
         selector=args.selector,
         max_items=args.max,
         max_chars=args.max_chars,
-        viewport_only=args.viewport,
+        viewport_only=vp,
+        coords=coords,
+        compact=bool(getattr(args, "compact", False)),
     )
     if args.keep_open and res.get("tab_id"):
         client.current_tab = res["tab_id"]
         if mode in ("read", "audit") and not args.selector and res.get("page"):
-            _seed_snapshot(client, res["tab_id"], res["page"])
+            _seed_snapshot(client, res["tab_id"], res["page"], filter_name=filt, viewport_only=vp)
 
     text = res.get("text", "")
     if args.keep_open and res.get("tab_id"):
@@ -534,6 +522,8 @@ def _cmd_multi(client: sc.SearchClient, args: argparse.Namespace, state: Dict[st
 
     mode, js_code = _resolve_browse_mode(args)
     wait = _build_wait_spec(args)
+    vp = bool(args.viewport or getattr(args, "compact", False))
+    coords = False if (getattr(args, "no_coords", False) or getattr(args, "compact", False)) else None
     res = client.browse(
         urls=urls,
         mode=mode,
@@ -545,7 +535,9 @@ def _cmd_multi(client: sc.SearchClient, args: argparse.Namespace, state: Dict[st
         selector=args.selector,
         max_items=args.max,
         max_chars=args.max_chars,
-        viewport_only=args.viewport,
+        viewport_only=vp,
+        coords=coords,
+        compact=bool(getattr(args, "compact", False)),
         workers=args.workers,
     )
     code = 0 if res.get("ok") else 1
@@ -575,8 +567,11 @@ def _cmd_flow(client: sc.SearchClient, args: argparse.Namespace, state: Dict[str
     tab_id = args.tab
     output_mode = args.output
     open_url = args.open_url
-    close_after = args.close
+    close_after = bool(args.close)
+    auto_close_opt = bool(getattr(args, "auto_close", False))
     settle_opt: Optional[bool] = False if args.no_settle else None
+    observe_opt: Optional[str] = getattr(args, "observe", None)
+    step_timeout: Optional[float] = getattr(args, "step_timeout", None)
 
     if raw_json is not None and raw_json.strip():
         try:
@@ -594,9 +589,15 @@ def _cmd_flow(client: sc.SearchClient, args: argparse.Namespace, state: Dict[str
             if not open_url and parsed.get("open"):
                 open_url = str(parsed["open"])
             if not close_after and parsed.get("close"):
-                close_after = bool(parsed["close"])
+                close_after = True
+            if not auto_close_opt and (parsed.get("autoClose") or parsed.get("auto_close")):
+                auto_close_opt = True
             if args.output_explicit is False and parsed.get("output"):
                 output_mode = str(parsed["output"])
+            if observe_opt is None and parsed.get("observe"):
+                observe_opt = str(parsed["observe"])
+            if step_timeout is None and parsed.get("stepSeconds") is not None:
+                step_timeout = float(parsed["stepSeconds"])
             if settle_opt is None and "settle" in parsed and parsed["settle"] is not None:
                 if not isinstance(parsed["settle"], bool):
                     raise _UsageError("flow JSON 'settle' must be a boolean")
@@ -612,7 +613,7 @@ def _cmd_flow(client: sc.SearchClient, args: argparse.Namespace, state: Dict[str
             open_step["mobile"] = True
         steps = [open_step, *steps]
 
-    if close_after:
+    if (close_after or (auto_close_opt and not open_url)) and (not steps or steps[-1].get("do") != "close"):
         steps = [*steps, {"do": "close"}]
 
     if not steps:
@@ -624,6 +625,9 @@ def _cmd_flow(client: sc.SearchClient, args: argparse.Namespace, state: Dict[str
         output=output_mode,
         stop_on_error=not args.continue_on_error,
         settle=settle_opt,
+        observe=observe_opt,
+        auto_close=True if auto_close_opt else None,
+        step_seconds=step_timeout,
     )
     if res.get("tab_id"):
         client.current_tab = res["tab_id"]
@@ -678,20 +682,26 @@ def _cmd_show(client: sc.SearchClient, args: argparse.Namespace, state: Dict[str
 
 def _cmd_read(client: sc.SearchClient, args: argparse.Namespace, state: Dict[str, Any]) -> Tuple[Any, str, int]:
     tid = args.tab or args.tab_id
+    filt = "all" if args.all else "interactive"
+    vp = bool(args.viewport or getattr(args, "compact", False))
+    coords = False if (getattr(args, "no_coords", False) or getattr(args, "compact", False)) else None
     res = client.read(
         tab_id=tid,
-        filter="all" if args.all else "interactive",
+        filter=filt,
         ref=args.ref,
         selector=args.selector,
         max_items=args.max,
         diff=args.diff,
-        viewport_only=args.viewport,
+        viewport_only=vp,
+        coords=coords,
+        compact=bool(getattr(args, "compact", False)),
     )
+    # Only remember explicit tab_id; never hijack active session tab with user's front tab.
+    if tid:
+        client.current_tab = tid
     resolved_tid = res.get("tab") or tid or client.current_tab
-    if resolved_tid:
-        client.current_tab = resolved_tid
     if not args.diff and not args.ref and not args.selector and res.get("page"):
-        _seed_snapshot(client, resolved_tid, res["page"])
+        _seed_snapshot(client, resolved_tid, res["page"], filter_name=filt, viewport_only=vp)
     text = sc.format_answer("read", res)
     return res, text, 0
 
@@ -704,7 +714,8 @@ def _cmd_find(client: sc.SearchClient, args: argparse.Namespace, state: Dict[str
 
 def _cmd_text(client: sc.SearchClient, args: argparse.Namespace, state: Dict[str, Any]) -> Tuple[Any, str, int]:
     tid = args.tab or args.tab_id
-    res = client.text(tab_id=tid, max_chars=args.max_chars, ref=args.ref)
+    mode = "reader" if getattr(args, "reader", False) else None
+    res = client.text(tab_id=tid, max_chars=args.max_chars, ref=args.ref, mode=mode)
     return res, sc.format_answer("text", res), 0
 
 
@@ -738,6 +749,19 @@ def _cmd_network(client: sc.SearchClient, args: argparse.Namespace, state: Dict[
     return res, res.get("text", ""), 0
 
 
+def _parse_csv_floats(raw: str, expected: int, label: str) -> List[float]:
+    parts = [p.strip() for p in raw.split(",")]
+    if len(parts) != expected:
+        raise _UsageError(f"{label} must have {expected} comma-separated numbers")
+    try:
+        vals = [float(p) for p in parts]
+    except ValueError as exc:
+        raise _UsageError(f"{label} must be numeric, got {raw!r}") from exc
+    if not all(math.isfinite(v) for v in vals):
+        raise _UsageError(f"{label} must be finite numbers")
+    return vals
+
+
 def _cmd_shot(client: sc.SearchClient, args: argparse.Namespace, state: Dict[str, Any]) -> Tuple[Any, str, int]:
     pos = list(args.args or [])
     if len(pos) > 2:
@@ -758,8 +782,10 @@ def _cmd_shot(client: sc.SearchClient, args: argparse.Namespace, state: Dict[str
         else:
             tid = pos[0]
 
+    fmt = "webp" if getattr(args, "webp", False) else None
+    region_norm = _parse_csv_floats(args.region_norm, 4, "--region-norm") if getattr(args, "region_norm", None) else None
     auto_created = out_path is None
-    target_path = _auto_shot_path() if auto_created else out_path
+    target_path = _auto_shot_path(".webp" if fmt == "webp" else ".jpg") if auto_created else out_path
     try:
         res = client.shot(
             tab_id=tid,
@@ -768,6 +794,11 @@ def _cmd_shot(client: sc.SearchClient, args: argparse.Namespace, state: Dict[str
             path=target_path,
             ref=args.ref,
             selector=args.selector,
+            match=getattr(args, "match", None),
+            format=fmt,
+            max_dim=getattr(args, "max_dim", None),
+            annotate=bool(getattr(args, "som", False)),
+            region_norm=region_norm,
         )
     except Exception:
         if auto_created:
@@ -787,12 +818,116 @@ def _cmd_shot(client: sc.SearchClient, args: argparse.Namespace, state: Dict[str
             os.unlink(target_path)
         except OSError:
             pass
-    raw_b64 = res.get("jpeg") or ""
-    byte_len = os.path.getsize(res["path"]) if res.get("path") and os.path.exists(res["path"]) else (len(raw_b64) * 3 // 4)
-    json_out = {k: v for k, v in res.items() if k != "jpeg"}
+    raw_b64, _ = sc._extract_image_b64(res)
+    byte_len = os.path.getsize(res["path"]) if res.get("path") and os.path.exists(res["path"]) else (len(raw_b64 or "") * 3 // 4)
+    json_out = {k: v for k, v in res.items() if k not in ("webp", "jpeg", "data")}
     json_out["bytes"] = byte_len
     text = f"{res.get('width', '?')}×{res.get('height', '?')} saved: {res.get('path', target_path)} ({byte_len} B)"
     return json_out, text, 0
+
+
+def _cmd_capture(client: sc.SearchClient, args: argparse.Namespace, state: Dict[str, Any]) -> Tuple[Any, str, int]:
+    pos = list(args.args or [])
+    if len(pos) > 2:
+        raise _UsageError("capture accepts at most [tab_id] [path]")
+    tid: Optional[str] = args.tab
+    out_path: Optional[str] = None
+    if tid is not None:
+        if len(pos) > 1:
+            raise _UsageError("capture: pass path only once when --tab is specified")
+        out_path = pos[0] if pos else None
+    elif len(pos) == 2:
+        tid, out_path = pos[0], pos[1]
+    elif len(pos) == 1:
+        if _looks_like_path(pos[0]) or not _looks_like_tab_id(pos[0], state):
+            out_path = pos[0]
+        else:
+            tid = pos[0]
+
+    fmt = "webp" if args.webp else None
+    auto_created = out_path is None
+    target_path = _auto_shot_path(".webp" if fmt == "webp" else ".jpg") if auto_created else out_path
+    try:
+        res = client.capture(
+            tab_id=tid,
+            annotate=not args.no_som,
+            scale=args.scale,
+            quality=args.quality,
+            max_dim=args.max_dim,
+            viewport_only=not args.all_elements,
+            coords=args.coords,
+            path=target_path,
+            format=fmt,
+        )
+    except Exception:
+        if auto_created:
+            try:
+                os.unlink(target_path)
+            except OSError:
+                pass
+        raise
+    saved_path = res.get("path") or target_path
+    if saved_path and os.path.exists(saved_path):
+        try:
+            os.chmod(saved_path, 0o600)
+        except OSError:
+            pass
+    raw_b64, _ = sc._extract_image_b64(res)
+    byte_len = os.path.getsize(saved_path) if saved_path and os.path.exists(saved_path) else (len(raw_b64 or "") * 3 // 4)
+    json_out = {k: v for k, v in res.items() if k not in ("webp", "jpeg", "data")}
+    json_out["bytes"] = byte_len
+    header = f"{res.get('width', '?')}×{res.get('height', '?')} saved: {saved_path} ({byte_len} B)"
+    page = res.get("page") or ""
+    text = f"{header}\n{page}" if page else header
+    return json_out, text, 0
+
+
+def _cmd_resize(client: sc.SearchClient, args: argparse.Namespace, state: Dict[str, Any]) -> Tuple[Any, str, int]:
+    pos = list(args.args or [])
+    tid = args.tab
+    if tid is None and len(pos) == 3:
+        tid, w_s, h_s = pos
+    elif len(pos) == 2:
+        w_s, h_s = pos
+    else:
+        raise _UsageError("resize requires [tab_id] <width> <height>")
+    try:
+        w, h = float(w_s), float(h_s)
+    except ValueError as exc:
+        raise _UsageError("resize width and height must be numbers") from exc
+    mobile: Optional[bool] = True if args.mobile else (False if args.desktop else None)
+    res = client.resize(w, h, tab_id=tid, mobile=mobile)
+    words = f"{res.get('width', w)}×{res.get('height', h)}" + (" as a phone" if res.get("mobile") else "")
+    if res.get("reloaded"):
+        words += ", reloaded"
+    return res, words, 0
+
+
+def _cmd_dialog(client: sc.SearchClient, args: argparse.Namespace, state: Dict[str, Any]) -> Tuple[Any, str, int]:
+    tid = args.tab
+    if args.accept and args.dismiss:
+        raise _UsageError("dialog: pick either --accept or --dismiss, not both")
+    if args.accept or args.dismiss or args.text is not None:
+        accept_flag = not args.dismiss
+        res = client.dialog(tab_id=tid, accept=accept_flag, text=args.text)
+        return res, f"next dialog armed ({'accept' if accept_flag else 'dismiss'})", 0
+    res = client.dialog(tab_id=tid)
+    return res, sc.format_answer("dialogs", res), 0
+
+
+def _cmd_upload(client: sc.SearchClient, args: argparse.Namespace, state: Dict[str, Any]) -> Tuple[Any, str, int]:
+    if not (args.ref or args.selector or args.match):
+        raise _UsageError("upload requires --ref, --selector, or --match")
+    if not args.paths:
+        raise _UsageError("upload requires at least one file path")
+    res = client.upload(
+        args.paths,
+        tab_id=args.tab,
+        ref=args.ref,
+        selector=args.selector,
+        match=args.match,
+    )
+    return res, f"{res.get('files', len(args.paths))} file(s) ({res.get('into', 'uploaded')})", 0
 
 
 def _cmd_act(client: sc.SearchClient, args: argparse.Namespace, state: Dict[str, Any]) -> Tuple[Any, str, int]:
@@ -826,17 +961,33 @@ def _cmd_act(client: sc.SearchClient, args: argparse.Namespace, state: Dict[str,
         ap.add_argument("--button", default={"double_click": "double", "triple_click": "triple", "right_click": "right"}.get(verb, "left"))
         ap.add_argument("--modifiers", "--mods", dest="modifiers", default=None)
         ap.add_argument("--selector", default=None)
+        ap.add_argument("--match", default=None)
+        ap.add_argument("--role", default=None)
+        ap.add_argument("--nth", type=int, default=None)
+        ap.add_argument("--norm", default=None)
+        ap.add_argument("--observe", default=None)
         ap.add_argument("--no-settle", action="store_true")
         ap.add_argument("target", nargs="?")
         ns = ap.parse_args(rest)
-        if not ns.target and not ns.selector:
-            raise _UsageError(f"act {verb} requires <ref|x,y> or --selector")
-        kw: Dict[str, Any] = {"tab_id": tid, "button": ns.button, "modifiers": ns.modifiers}
+        if not ns.target and not ns.selector and not ns.match and not ns.norm:
+            raise _UsageError(f"act {verb} requires <ref|x,y>, --selector, --match, or --norm X,Y")
+        kw: Dict[str, Any] = {
+            "tab_id": tid,
+            "button": ns.button,
+            "modifiers": ns.modifiers,
+            "role": ns.role,
+            "nth": ns.nth,
+            "observe": ns.observe,
+        }
         if ns.no_settle:
             kw["settle"] = False
         if ns.selector:
             kw["selector"] = ns.selector
-        else:
+        if ns.match:
+            kw["match"] = ns.match
+        if ns.norm:
+            kw["norm"] = _parse_csv_floats(ns.norm, 2, "--norm")
+        if ns.target:
             kw.update(_parse_target(ns.target))
         res = client.click(**kw)
         return res, sc.format_answer("click", res, compact=True), 0
@@ -844,49 +995,120 @@ def _cmd_act(client: sc.SearchClient, args: argparse.Namespace, state: Dict[str,
     if verb == "hover":
         ap = _ArgParser(prog="sweb act hover", add_help=False)
         ap.add_argument("--selector", default=None)
+        ap.add_argument("--match", default=None)
+        ap.add_argument("--role", default=None)
+        ap.add_argument("--nth", type=int, default=None)
+        ap.add_argument("--norm", default=None)
+        ap.add_argument("--observe", default=None)
         ap.add_argument("target", nargs="?")
         ns = ap.parse_args(rest)
-        if not ns.target and not ns.selector:
-            raise _UsageError("act hover requires <ref|x,y> or --selector")
-        kw = {"tab_id": tid}
+        if not ns.target and not ns.selector and not ns.match and not ns.norm:
+            raise _UsageError("act hover requires <ref|x,y>, --selector, --match, or --norm X,Y")
+        kw = {"tab_id": tid, "role": ns.role, "nth": ns.nth, "observe": ns.observe}
         if ns.selector:
             kw["selector"] = ns.selector
-        else:
+        if ns.match:
+            kw["match"] = ns.match
+        if ns.norm:
+            kw["norm"] = _parse_csv_floats(ns.norm, 2, "--norm")
+        if ns.target:
             kw.update(_parse_target(ns.target))
         res = client.hover(**kw)
         return res, sc.format_answer("hover", res, compact=True), 0
 
     if verb == "fill":
         selector: Optional[str] = None
-        items = list(rest)
-        if items and items[0] == "--selector":
-            if len(items) < 2:
-                raise _UsageError("act fill --selector requires a CSS selector")
-            selector = items[1]
-            items = items[2:]
-        elif items and items[0].startswith("--selector="):
-            selector = items[0].split("=", 1)[1]
-            items = items[1:]
-        if items and items[0] == "--":
-            items = items[1:]
-        if selector:
+        match_arg: Optional[str] = None
+        role_arg: Optional[str] = None
+        nth_arg: Optional[int] = None
+        obs_arg: Optional[str] = None
+        items: List[str] = []
+        idx = 0
+        while idx < len(rest):
+            tok = rest[idx]
+            if tok == "--":
+                items.extend(rest[idx + 1:])
+                break
+            if tok == "--selector" and idx + 1 < len(rest):
+                selector = rest[idx + 1]
+                idx += 2
+            elif tok.startswith("--selector="):
+                selector = tok.split("=", 1)[1]
+                idx += 1
+            elif tok == "--match" and idx + 1 < len(rest):
+                match_arg = rest[idx + 1]
+                idx += 2
+            elif tok.startswith("--match="):
+                match_arg = tok.split("=", 1)[1]
+                idx += 1
+            elif tok == "--role" and idx + 1 < len(rest):
+                role_arg = rest[idx + 1]
+                idx += 2
+            elif tok.startswith("--role="):
+                role_arg = tok.split("=", 1)[1]
+                idx += 1
+            elif tok == "--nth" and idx + 1 < len(rest):
+                try:
+                    nth_arg = int(rest[idx + 1])
+                except ValueError as exc:
+                    raise _UsageError(f"act fill --nth must be an integer, got {rest[idx + 1]!r}") from exc
+                idx += 2
+            elif tok.startswith("--nth="):
+                raw_n = tok.split("=", 1)[1]
+                try:
+                    nth_arg = int(raw_n)
+                except ValueError as exc:
+                    raise _UsageError(f"act fill --nth must be an integer, got {raw_n!r}") from exc
+                idx += 1
+            elif tok == "--observe" and idx + 1 < len(rest):
+                obs_arg = rest[idx + 1]
+                idx += 2
+            elif tok.startswith("--observe="):
+                obs_arg = tok.split("=", 1)[1]
+                idx += 1
+            elif tok in ("--selector", "--match", "--role", "--nth", "--observe"):
+                raise _UsageError(f"act fill {tok} requires a value")
+            else:
+                items.append(tok)
+                idx += 1
+        if selector or match_arg:
             if not items:
-                raise _UsageError("act fill --selector SEL requires <value>")
+                raise _UsageError("act fill --selector/--match requires <value>")
             value = " ".join(items)
-            res = client.fill(value, tab_id=tid, selector=selector)
+            res = client.fill(
+                value,
+                tab_id=tid,
+                selector=selector,
+                match=match_arg,
+                role=role_arg,
+                nth=nth_arg,
+                observe=obs_arg,
+            )
         else:
             if len(items) < 2:
-                raise _UsageError("act fill requires <ref|selector> <value>")
+                raise _UsageError("act fill requires <ref|selector> <value> (or --match/--selector)")
             target_info = _parse_target(items[0])
             value = " ".join(items[1:])
             if "coordinate" in target_info:
                 raise _UsageError("act fill requires a ref or CSS selector, not coordinates")
-            res = client.fill(value, tab_id=tid, ref=target_info.get("ref"), selector=target_info.get("selector"))
+            res = client.fill(
+                value,
+                tab_id=tid,
+                ref=target_info.get("ref"),
+                selector=target_info.get("selector"),
+                role=role_arg,
+                nth=nth_arg,
+                observe=obs_arg,
+            )
         return res, sc.format_answer("fill", res, compact=True), 0
 
     if verb == "type":
         ref_arg: Optional[str] = None
         sel_arg: Optional[str] = None
+        match_arg_t: Optional[str] = None
+        role_arg_t: Optional[str] = None
+        nth_arg_t: Optional[int] = None
+        obs_arg_t: Optional[str] = None
         keys_flag = False
         no_settle = False
         text_parts: List[str] = []
@@ -918,6 +1140,45 @@ def _cmd_act(client: sc.SearchClient, args: argparse.Namespace, state: Dict[str,
             elif tok.startswith("--selector="):
                 sel_arg = tok.split("=", 1)[1]
                 idx += 1
+            elif tok == "--match":
+                if idx + 1 >= len(rest):
+                    raise _UsageError("act type --match requires a label")
+                match_arg_t = rest[idx + 1]
+                idx += 2
+            elif tok.startswith("--match="):
+                match_arg_t = tok.split("=", 1)[1]
+                idx += 1
+            elif tok == "--role":
+                if idx + 1 >= len(rest):
+                    raise _UsageError("act type --role requires a role")
+                role_arg_t = rest[idx + 1]
+                idx += 2
+            elif tok.startswith("--role="):
+                role_arg_t = tok.split("=", 1)[1]
+                idx += 1
+            elif tok == "--nth":
+                if idx + 1 >= len(rest):
+                    raise _UsageError("act type --nth requires an integer")
+                try:
+                    nth_arg_t = int(rest[idx + 1])
+                except ValueError as exc:
+                    raise _UsageError(f"act type --nth must be an integer, got {rest[idx + 1]!r}") from exc
+                idx += 2
+            elif tok.startswith("--nth="):
+                raw_n = tok.split("=", 1)[1]
+                try:
+                    nth_arg_t = int(raw_n)
+                except ValueError as exc:
+                    raise _UsageError(f"act type --nth must be an integer, got {raw_n!r}") from exc
+                idx += 1
+            elif tok == "--observe":
+                if idx + 1 >= len(rest):
+                    raise _UsageError("act type --observe requires a mode")
+                obs_arg_t = rest[idx + 1]
+                idx += 2
+            elif tok.startswith("--observe="):
+                obs_arg_t = tok.split("=", 1)[1]
+                idx += 1
             else:
                 text_parts.append(tok)
                 idx += 1
@@ -927,7 +1188,11 @@ def _cmd_act(client: sc.SearchClient, args: argparse.Namespace, state: Dict[str,
             "tab_id": tid,
             "ref": ref_arg,
             "selector": sel_arg,
+            "match": match_arg_t,
+            "role": role_arg_t,
+            "nth": nth_arg_t,
             "keys": keys_flag,
+            "observe": obs_arg_t,
         }
         if no_settle:
             kw_type["settle"] = False
@@ -936,6 +1201,7 @@ def _cmd_act(client: sc.SearchClient, args: argparse.Namespace, state: Dict[str,
 
     if verb == "key":
         repeat_arg: Optional[int] = None
+        obs_arg_k: Optional[str] = None
         no_settle = False
         key_parts: List[str] = []
         idx = 0
@@ -962,12 +1228,20 @@ def _cmd_act(client: sc.SearchClient, args: argparse.Namespace, state: Dict[str,
                 except ValueError as exc:
                     raise _UsageError(f"act key --repeat must be an integer, got {raw_r!r}") from exc
                 idx += 1
+            elif tok == "--observe":
+                if idx + 1 >= len(rest):
+                    raise _UsageError("act key --observe requires a mode")
+                obs_arg_k = rest[idx + 1]
+                idx += 2
+            elif tok.startswith("--observe="):
+                obs_arg_k = tok.split("=", 1)[1]
+                idx += 1
             else:
                 key_parts.append(tok)
                 idx += 1
         if not key_parts:
             raise _UsageError("act key requires <keys>")
-        kw_key: Dict[str, Any] = {"tab_id": tid, "repeat": repeat_arg}
+        kw_key: Dict[str, Any] = {"tab_id": tid, "repeat": repeat_arg, "observe": obs_arg_k}
         if no_settle:
             kw_key["settle"] = False
         res = client.key(" ".join(key_parts), **kw_key)
@@ -977,7 +1251,12 @@ def _cmd_act(client: sc.SearchClient, args: argparse.Namespace, state: Dict[str,
         ap = _ArgParser(prog=f"sweb act {verb}", add_help=False)
         ap.add_argument("--ref", default=None)
         ap.add_argument("--selector", default=None)
+        ap.add_argument("--match", default=None)
+        ap.add_argument("--role", default=None)
+        ap.add_argument("--nth", type=int, default=None)
         ap.add_argument("--coordinate", default=None)
+        ap.add_argument("--norm", default=None)
+        ap.add_argument("--observe", default=None)
         ap.add_argument("items", nargs="*")
         ns = ap.parse_args(rest)
         coord = None
@@ -986,14 +1265,25 @@ def _cmd_act(client: sc.SearchClient, args: argparse.Namespace, state: Dict[str,
             if "coordinate" not in parsed:
                 raise _UsageError("--coordinate must be x,y")
             coord = parsed["coordinate"]
+        norm_pt = _parse_csv_floats(ns.norm, 2, "--norm") if ns.norm else None
         if verb == "scroll_to":
             target_ref = ns.ref
             target_sel = ns.selector
-            if ns.items and not target_ref and not target_sel:
+            if ns.items and not target_ref and not target_sel and not ns.match:
                 parsed = _parse_target(ns.items[0])
                 target_ref = parsed.get("ref")
                 target_sel = parsed.get("selector")
-            res = client.scroll(tab_id=tid, ref=target_ref, selector=target_sel, coordinate=coord)
+            res = client.scroll(
+                tab_id=tid,
+                ref=target_ref,
+                selector=target_sel,
+                match=ns.match,
+                role=ns.role,
+                nth=ns.nth,
+                coordinate=coord,
+                norm=norm_pt,
+                observe=ns.observe,
+            )
             return res, sc.format_answer("scroll", res, compact=True), 0
         if not ns.items:
             raise _UsageError("act scroll requires <up|down|left|right> [amount]")
@@ -1012,34 +1302,46 @@ def _cmd_act(client: sc.SearchClient, args: argparse.Namespace, state: Dict[str,
             amount=amount,
             ref=ns.ref,
             selector=ns.selector,
+            match=ns.match,
+            role=ns.role,
+            nth=ns.nth,
             coordinate=coord,
+            norm=norm_pt,
+            observe=ns.observe,
         )
         return res, sc.format_answer("scroll", res, compact=True), 0
 
     if verb == "drag":
         ap = _ArgParser(prog="sweb act drag", add_help=False)
+        ap.add_argument("--norm", default=None)
+        ap.add_argument("--to-norm", default=None)
+        ap.add_argument("--observe", default=None)
         ap.add_argument("--no-settle", action="store_true")
         ap.add_argument("points", nargs="*")
         ns = ap.parse_args(rest)
-        if len(ns.points) != 2:
-            raise _UsageError("act drag requires <from_ref|x,y> <to_ref|x,y>")
-        src = _parse_target(ns.points[0])
-        dst = _parse_target(ns.points[1])
-        kw = {"tab_id": tid}
+        kw = {"tab_id": tid, "observe": ns.observe}
         if ns.no_settle:
             kw["settle"] = False
-        if "ref" in src:
-            kw["ref"] = src["ref"]
-        elif "coordinate" in src:
-            kw["coordinate"] = src["coordinate"]
+        if ns.norm and ns.to_norm:
+            kw["norm"] = _parse_csv_floats(ns.norm, 2, "--norm")
+            kw["to_norm"] = _parse_csv_floats(ns.to_norm, 2, "--to-norm")
         else:
-            raise _UsageError("act drag source must be a ref or x,y coordinate")
-        if "ref" in dst:
-            kw["to_ref"] = dst["ref"]
-        elif "coordinate" in dst:
-            kw["to_coordinate"] = dst["coordinate"]
-        else:
-            raise _UsageError("act drag destination must be a ref or x,y coordinate")
+            if len(ns.points) != 2:
+                raise _UsageError("act drag requires <from_ref|x,y> <to_ref|x,y> (or --norm/--to-norm)")
+            src = _parse_target(ns.points[0])
+            dst = _parse_target(ns.points[1])
+            if "ref" in src:
+                kw["ref"] = src["ref"]
+            elif "coordinate" in src:
+                kw["coordinate"] = src["coordinate"]
+            else:
+                raise _UsageError("act drag source must be a ref or x,y coordinate")
+            if "ref" in dst:
+                kw["to_ref"] = dst["ref"]
+            elif "coordinate" in dst:
+                kw["to_coordinate"] = dst["coordinate"]
+            else:
+                raise _UsageError("act drag destination must be a ref or x,y coordinate")
         res = client.drag(**kw)
         return res, sc.format_answer("drag", res, compact=True), 0
 
@@ -1047,13 +1349,14 @@ def _cmd_act(client: sc.SearchClient, args: argparse.Namespace, state: Dict[str,
         ap = _ArgParser(prog="sweb act navigate", add_help=False)
         ap.add_argument("--no-wait", action="store_true")
         ap.add_argument("--seconds", type=float, default=None)
+        ap.add_argument("--observe", default=None)
         ap.add_argument("url", nargs="?")
         ns = ap.parse_args(rest)
         if not ns.url:
             raise _UsageError("act navigate requires <url>")
         if ns.seconds is not None and (not math.isfinite(ns.seconds) or ns.seconds < 0):
             raise _UsageError("act navigate --seconds must be a finite number >= 0")
-        res = client.navigate(ns.url, tab_id=tid, wait=not ns.no_wait, seconds=ns.seconds)
+        res = client.navigate(ns.url, tab_id=tid, wait=not ns.no_wait, seconds=ns.seconds, observe=ns.observe)
         return res, sc.format_answer("navigate", res), 0
 
     if verb == "sleep":
@@ -1075,17 +1378,19 @@ def _cmd_act(client: sc.SearchClient, args: argparse.Namespace, state: Dict[str,
         ap = _ArgParser(prog="sweb act wait", add_help=False)
         ap.add_argument("--selector", default=None)
         ap.add_argument("--text", default=None)
+        ap.add_argument("--url", default=None)
+        ap.add_argument("--gone", action="store_true")
         ap.add_argument("--idle", action="store_true")
         ap.add_argument("--seconds", type=float, default=None)
         ap.add_argument("extra", nargs="*")
         ns = ap.parse_args(rest)
-        if not ns.selector and not ns.text and not ns.idle:
+        if not ns.selector and not ns.text and not ns.url and not ns.idle:
             secs = ns.seconds
             if secs is None and ns.extra:
                 try:
                     secs = float(ns.extra[0])
                 except ValueError as exc:
-                    raise _UsageError("act wait requires --selector, --text, --idle, or --seconds N") from exc
+                    raise _UsageError("act wait requires --selector, --text, --url, --idle, or --seconds N") from exc
             if secs is not None:
                 if not math.isfinite(secs) or secs < 0:
                     raise _UsageError("act wait seconds must be a finite number >= 0")
@@ -1098,19 +1403,36 @@ def _cmd_act(client: sc.SearchClient, args: argparse.Namespace, state: Dict[str,
             tab_id=tid,
             selector=ns.selector,
             text=ns.text,
+            url=ns.url,
+            gone=ns.gone,
             idle=ns.idle,
             seconds=ns.seconds,
         )
         return res, sc.format_answer("wait", res, compact=True), 0
 
     if verb == "focus":
-        if not rest:
-            raise _UsageError("act focus requires <ref|selector>")
-        target = _parse_target(rest[0])
+        ap = _ArgParser(prog="sweb act focus", add_help=False)
+        ap.add_argument("--selector", default=None)
+        ap.add_argument("--match", default=None)
+        ap.add_argument("--role", default=None)
+        ap.add_argument("--nth", type=int, default=None)
+        ap.add_argument("target", nargs="?")
+        ns = ap.parse_args(rest)
+        if not ns.target and not ns.selector and not ns.match:
+            raise _UsageError("act focus requires <ref|selector>, --selector, or --match")
         req: Dict[str, Any] = {"do": "a.focus"}
         if tid or client.current_tab:
             req["id"] = tid or client.current_tab
-        req.update(target)
+        if ns.selector:
+            req["selector"] = ns.selector
+        if ns.match:
+            req["match"] = ns.match
+        if ns.role:
+            req["role"] = ns.role
+        if ns.nth is not None:
+            req["nth"] = ns.nth
+        if ns.target:
+            req.update(_parse_target(ns.target))
         res = client.ask(req)
         return res, sc.format_answer("focus", res, compact=True), 0
 
@@ -1123,10 +1445,13 @@ def _cmd_act(client: sc.SearchClient, args: argparse.Namespace, state: Dict[str,
 def _add_browse_options(p: argparse.ArgumentParser, *, include_keep_open: bool = False) -> None:
     p.add_argument("--read", action="store_true", help="Return interactive elements with refs (default)")
     p.add_argument("--text", action="store_true", help="Return article/body text")
+    p.add_argument("--reader", action="store_true", help="Return cleaned Markdown reader text")
     p.add_argument("--js", metavar="EXPR", default=None, help="Evaluate JS expression in page world")
     p.add_argument("--audit", action="store_true", help="Concurrent read + console errors + failed network requests")
     p.add_argument("--all", action="store_true", help="Include non-interactive labeled elements (filter=all)")
     p.add_argument("--viewport", action="store_true", help="Omit (offscreen) elements")
+    p.add_argument("--compact", action="store_true", help="Compact viewport snapshot without coordinates")
+    p.add_argument("--no-coords", action="store_true", help="Omit @x,y coordinates in read output")
     p.add_argument("--selector", metavar="CSS", default=None, help="Scope read to CSS selector")
     p.add_argument("--mobile", action="store_true", help="Emulate iPhone viewport (390x844) + mobile UA")
     p.add_argument("--private", action="store_true", help="Isolated ephemeral cookie store (signed out)")
@@ -1151,11 +1476,11 @@ def build_parser() -> _ArgParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n"
-            "  sweb fetch https://example.com --text\n"
+            "  sweb fetch https://example.com --reader\n"
             "  sweb fetch http://localhost:3000 --audit --idle\n"
             "  sweb multi https://a.com https://b.com --text --workers 4\n"
-            "  sweb flow --open https://example.com --close --steps '[{\"do\":\"read\"}]'\n"
-            "  sweb open https://example.com && sweb read --viewport && sweb act click r1 && sweb read --diff\n"
+            "  sweb flow --open https://example.com --auto-close --observe diff --steps '[{\"do\":\"click\",\"match\":\"More\"}]'\n"
+            "  sweb open https://example.com && sweb read --compact && sweb act click --match Submit --observe diff\n"
         ),
     )
     # Listed in root help; extracted flexibly from any position before parse_args.
@@ -1201,6 +1526,14 @@ def build_parser() -> _ArgParser:
     p_flow.add_argument("--private", action="store_true", help="Open tab in private cookie store (with --open)")
     p_flow.add_argument("--mobile", action="store_true", help="Open tab in mobile viewport (with --open)")
     p_flow.add_argument("--close", action="store_true", help="Append guaranteed close step")
+    p_flow.add_argument("--auto-close", action="store_true", help="Close opened tab automatically on exit or error")
+    p_flow.add_argument(
+        "--observe",
+        choices=("none", "diff", "viewport", "all", "text", "reader", "audit", "shot", "capture"),
+        default=None,
+        help="Attach trailing page observation to batch response",
+    )
+    p_flow.add_argument("--step-timeout", type=float, default=None, help="Per-step timeout in seconds")
     p_flow.add_argument("--steps", metavar="JSON", default=None, help="Inline JSON array/object of steps")
     p_flow.add_argument("--file", metavar="PATH", default=None, help="JSON file of steps ('-' for stdin)")
     p_flow.add_argument(
@@ -1250,6 +1583,8 @@ def build_parser() -> _ArgParser:
     p_read.add_argument("--all", action="store_true", help="Include non-interactive labeled elements")
     p_read.add_argument("--diff", action="store_true", help="Return delta vs previous snapshot for this tab")
     p_read.add_argument("--viewport", action="store_true", help="Omit (offscreen) elements")
+    p_read.add_argument("--compact", action="store_true", help="Compact viewport snapshot without coordinates")
+    p_read.add_argument("--no-coords", action="store_true", help="Omit @x,y coordinates")
     p_read.add_argument("--selector", metavar="CSS", default=None, help="Scope read to CSS selector")
     p_read.add_argument("--ref", metavar="REF", default=None, help="Scope read under element ref")
     p_read.add_argument("--max", type=int, default=None, help="Max elements")
@@ -1267,6 +1602,7 @@ def build_parser() -> _ArgParser:
     p_text.add_argument("tab_id", nargs="?", default=None, help="Tab ID")
     p_text.add_argument("--tab", metavar="ID", default=None, help="Tab ID")
     p_text.add_argument("--ref", metavar="REF", default=None, help="Extract text under element ref")
+    p_text.add_argument("--reader", action="store_true", help="Cleaned Markdown reader extraction")
     p_text.add_argument("--max-chars", type=int, default=None, help="Max characters to return")
     p_text.set_defaults(handler=_cmd_text)
 
@@ -1280,19 +1616,20 @@ def build_parser() -> _ArgParser:
     # act
     p_act = sub.add_parser(
         "act",
-        help="Single-action helper: click, hover, fill, type, key, scroll, navigate, wait, sleep, drag",
+        help="Single-action helper: click, hover, fill, type, key, scroll, navigate, wait, sleep, drag, focus",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Act verbs:\n"
-            "  sweb act [tab_id] click <ref|x,y> [--button left|double|triple|right] [--modifiers M] [--no-settle]\n"
-            "  sweb act [tab_id] hover <ref|x,y>\n"
-            "  sweb act [tab_id] fill <ref|selector> <value>\n"
-            "  sweb act [tab_id] type <text> [--ref R] [--keys] [--no-settle]\n"
-            "  sweb act [tab_id] key <keys> [--repeat N] [--no-settle]\n"
-            "  sweb act [tab_id] drag <from_ref|x,y> <to_ref|x,y> [--no-settle]\n"
-            "  sweb act [tab_id] scroll <up|down|left|right> [amount] [--ref R]\n"
-            "  sweb act [tab_id] navigate <url> [--no-wait] [--seconds N]\n"
-            "  sweb act [tab_id] wait [--selector S|--text T|--idle|--seconds N]\n"
+            "  sweb act [tab_id] click <ref|x,y>|--match LABEL|--norm X,Y [--button left|double|triple|right] [--observe diff]\n"
+            "  sweb act [tab_id] hover <ref|x,y>|--match LABEL|--norm X,Y [--observe diff]\n"
+            "  sweb act [tab_id] fill <ref|selector> <value> | --match LABEL <value> [--observe diff]\n"
+            "  sweb act [tab_id] type <text> [--ref R|--match LABEL] [--keys] [--no-settle] [--observe diff]\n"
+            "  sweb act [tab_id] key <keys> [--repeat N] [--no-settle] [--observe diff]\n"
+            "  sweb act [tab_id] drag <from_ref|x,y> <to_ref|x,y> | --norm X,Y --to-norm X,Y [--observe diff]\n"
+            "  sweb act [tab_id] scroll <up|down|left|right> [amount] [--ref R|--match LABEL|--norm X,Y] [--observe diff]\n"
+            "  sweb act [tab_id] navigate <url> [--no-wait] [--seconds N] [--observe diff]\n"
+            "  sweb act [tab_id] wait [--selector S|--text T|--url U|--gone|--idle|--seconds N]\n"
+            "  sweb act [tab_id] focus <ref|selector>|--match LABEL\n"
         ),
     )
     p_act.add_argument("--tab", metavar="ID", default=None, help="Tab ID")
@@ -1320,14 +1657,57 @@ def build_parser() -> _ArgParser:
     p_net.set_defaults(handler=_cmd_network)
 
     # shot
-    p_shot = sub.add_parser("shot", help="Save a JPEG screenshot to disk (pull-model)")
+    p_shot = sub.add_parser("shot", help="Save a JPEG/WebP screenshot to disk (pull-model)")
     p_shot.add_argument("--tab", metavar="ID", default=None, help="Tab ID")
     p_shot.add_argument("--scale", type=float, default=0.5, help="Scale 0.1-1.0 (default 0.5)")
-    p_shot.add_argument("--quality", type=float, default=0.75, help="JPEG quality 0.1-1.0 (default 0.75)")
+    p_shot.add_argument("--quality", type=float, default=0.75, help="Image quality 0.1-1.0 (default 0.75)")
+    p_shot.add_argument("--max-dim", type=int, default=None, help="Clamp longest edge in px (e.g. 1280)")
+    p_shot.add_argument("--webp", action="store_true", help="Encode as WebP instead of JPEG")
+    p_shot.add_argument("--som", "--annotate", dest="som", action="store_true", help="Overlay [rN] Set-of-Mark badges")
     p_shot.add_argument("--ref", metavar="REF", default=None, help="Capture just one element ref")
     p_shot.add_argument("--selector", metavar="CSS", default=None, help="Capture element matching CSS selector")
-    p_shot.add_argument("args", nargs="*", metavar="[tab_id] [path]", help="Optional tab ID and/or output JPEG path")
+    p_shot.add_argument("--match", metavar="LABEL", default=None, help="Capture element matching label/text")
+    p_shot.add_argument("--region-norm", metavar="X0,Y0,X1,Y1", default=None, help="Crop normalized 0..1000 box")
+    p_shot.add_argument("args", nargs="*", metavar="[tab_id] [path]", help="Optional tab ID and/or output image path")
     p_shot.set_defaults(handler=_cmd_shot)
+
+    # capture (alias: som)
+    p_cap = sub.add_parser("capture", aliases=["som"], help="Atomic Set-of-Mark screenshot + compact DOM snapshot")
+    p_cap.add_argument("--tab", metavar="ID", default=None, help="Tab ID")
+    p_cap.add_argument("--scale", type=float, default=0.5, help="Scale 0.1-1.0 (default 0.5)")
+    p_cap.add_argument("--quality", type=float, default=0.7, help="Image quality 0.1-1.0 (default 0.7)")
+    p_cap.add_argument("--max-dim", type=int, default=1280, help="Clamp longest edge in px (default 1280)")
+    p_cap.add_argument("--webp", action="store_true", help="Encode as WebP")
+    p_cap.add_argument("--no-som", action="store_true", help="Disable [rN] badge overlay")
+    p_cap.add_argument("--all", dest="all_elements", action="store_true", help="Include offscreen elements")
+    p_cap.add_argument("--coords", action="store_true", help="Include @x,y coordinates in DOM text")
+    p_cap.add_argument("args", nargs="*", metavar="[tab_id] [path]", help="Optional tab ID and/or output image path")
+    p_cap.set_defaults(handler=_cmd_capture)
+
+    # resize
+    p_resize = sub.add_parser("resize", help="Resize a tab viewport (optional --mobile/--desktop)")
+    p_resize.add_argument("--tab", metavar="ID", default=None, help="Tab ID")
+    p_resize.add_argument("--mobile", action="store_true", help="Emulate mobile user-agent")
+    p_resize.add_argument("--desktop", action="store_true", help="Restore desktop user-agent")
+    p_resize.add_argument("args", nargs="+", metavar="[tab_id] width height", help="Optional tab ID, width, height")
+    p_resize.set_defaults(handler=_cmd_resize)
+
+    # dialog
+    p_dlg = sub.add_parser("dialog", help="List recent dialogs or arm next alert/confirm/prompt response")
+    p_dlg.add_argument("--tab", metavar="ID", default=None, help="Tab ID")
+    p_dlg.add_argument("--accept", action="store_true", help="Accept next dialog")
+    p_dlg.add_argument("--dismiss", action="store_true", help="Dismiss next dialog")
+    p_dlg.add_argument("--text", metavar="STR", default=None, help="Prompt reply text")
+    p_dlg.set_defaults(handler=_cmd_dialog)
+
+    # upload
+    p_up = sub.add_parser("upload", help="Attach local files to a file input")
+    p_up.add_argument("--tab", metavar="ID", default=None, help="Tab ID")
+    p_up.add_argument("--ref", metavar="REF", default=None, help="Target element ref")
+    p_up.add_argument("--selector", metavar="CSS", default=None, help="Target CSS selector")
+    p_up.add_argument("--match", metavar="LABEL", default=None, help="Target element label")
+    p_up.add_argument("paths", nargs="+", metavar="PATH", help="Local file path(s) to upload")
+    p_up.set_defaults(handler=_cmd_upload)
 
     return parser
 
@@ -1384,6 +1764,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     client_kwargs: Dict[str, Any] = {
         "world": gopts["world"],
         "socket_path": gopts["socket"],
+        "keepalive": args.command in ("flow", "multi", "fetch"),
     }
     if gopts["timeout"] is not None:
         client_kwargs["timeout"] = gopts["timeout"]
@@ -1413,6 +1794,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except Exception as exc:
         sys.stderr.write(f"error: {exc}\n")
         return 1
+    finally:
+        client.close_pool()
 
     _sync_state_from_client(client, state)
     try:

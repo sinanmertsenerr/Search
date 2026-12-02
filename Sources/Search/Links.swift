@@ -22,9 +22,12 @@ final class Links: NSObject, NSApplicationDelegate {
     /// owed the last second or so of browsing anywhere to finish writing it
     /// down on their own.
     private static var flush: (() -> Void)?
+    /// Clean shutdown on SIGTERM so `bench.sock` is unlinked rather than left stale on disk.
+    private var sigtermSource: DispatchSourceSignal?
 
     func applicationWillTerminate(_ notification: Notification) {
         Links.flush?()
+        MainActor.assumeIsolated { Bench.shared.stop() }
     }
 
     /// Downloads still coming in are asked about first, and kept to go on
@@ -64,6 +67,14 @@ final class Links: NSObject, NSApplicationDelegate {
     /// for AppKit's.
     func applicationWillFinishLaunching(_ notification: Notification) {
         Links.watchForTrouble()
+        signal(SIGTERM, SIG_IGN)
+        let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        term.setEventHandler {
+            MainActor.assumeIsolated { Bench.shared.stop() }
+            NSApp.terminate(nil)
+        }
+        term.resume()
+        sigtermSource = term
         let events = NSAppleEventManager.shared()
         events.setEventHandler(
             self, andSelector: #selector(handle(getURL:reply:)),
