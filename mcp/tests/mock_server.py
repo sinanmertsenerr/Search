@@ -81,12 +81,14 @@ ALL_VERBS = (
     "a.scroll",
     "a.focus",
     "a.shot",
+    "a.capture",
     "a.gif",
     "a.js",
     "a.console",
     "a.network",
     "a.dialog",
     "a.dialogs",
+    "a.sleep",
     "a.batch",
 )
 
@@ -273,7 +275,7 @@ class MockElement:
     text: str = ""
     on_click: Callable[["MockTab", "MockElement"], None] | None = None
 
-    def format_line(self, focused_ref: str | None = None) -> str:
+    def format_line(self, focused_ref: str | None = None, *, include_coords: bool = True) -> str:
         """Render element line matching Agent.swift:1576-1604."""
         if self.role == "file" and self.hidden:
             s = f"[{self.ref}] file"
@@ -316,8 +318,11 @@ class MockElement:
         if self.role == "link" and self.href and not self.href.startswith("javascript:"):
             s += f" → {_clean_text(self.href, 80)}"
 
-        place = " (offscreen)" if self.offscreen else f" @{self.x},{self.y}"
-        return s + place
+        if self.offscreen:
+            return s + " (offscreen)"
+        if include_coords:
+            return s + f" @{self.x},{self.y}"
+        return s
 
     def searchable_text(self) -> str:
         return " ".join(
@@ -419,6 +424,8 @@ class MockTab:
     long_requests: int = 0
     idle_timeout: bool = False
     js_results: dict[str, Any] = field(default_factory=dict)
+    last_read_lines: list[str] | None = None
+    last_read_url: str | None = None
 
     def find_element(self, ref: str | None = None, selector: str | None = None) -> MockElement | None:
         if ref:
@@ -454,6 +461,43 @@ class MockTab:
             return None
         return None
 
+    def match_element(
+        self,
+        match: str,
+        *,
+        role: str | None = None,
+        nth: int | None = None,
+        exact: bool = False,
+    ) -> tuple[MockElement | None, str | None]:
+        needle = str(match).strip().lower()
+        want_role = str(role).strip().lower() if role else None
+        exact_hits: list[MockElement] = []
+        sub_hits: list[MockElement] = []
+        for el in self.elements:
+            if el.hidden and el.role != "file":
+                continue
+            if want_role and el.role.lower() != want_role:
+                continue
+            fields = [el.name, el.placeholder, el.el_id, el.el_name, el.text]
+            lowered = [f.strip().lower() for f in fields if f]
+            if any(f == needle for f in lowered):
+                exact_hits.append(el)
+            elif not exact and any(needle in f for f in lowered):
+                sub_hits.append(el)
+        candidates = exact_hits if exact_hits else sub_hits
+        if not candidates:
+            role_note = f" (role={role})" if role else ""
+            return None, f"no element matches “{match}”{role_note}"
+        if nth is not None:
+            idx = int(nth)
+            if idx < 0 or idx >= len(candidates):
+                return None, f"match “{match}” has {len(candidates)} candidate(s), nth={idx} out of range"
+            return candidates[idx], None
+        if len(candidates) == 1:
+            return candidates[0], None
+        cands = ", ".join(f"[{c.ref}] {c.role} \"{c.name}\"" for c in candidates[:5])
+        return None, f"ambiguous match “{match}” ({len(candidates)} matches: {cands}) — specify role or nth"
+
 
 @dataclass
 class _InjectedError:
@@ -478,32 +522,49 @@ class _RequestHandler(socketserver.StreamRequestHandler):
         mock: MockSearchServer = self.server.mock  # type: ignore[attr-defined]
         mock._on_connect()
         try:
-            # Read one newline-terminated JSON object (up to 40 MB for 24 MB base64 uploads).
-            raw = self.rfile.readline(40_000_000)
-            if not raw:
-                return
-            if mock._consume_disconnect():
-                return
-            if mock._consume_malformed():
-                self.wfile.write(b"{not valid json\n")
-                self.wfile.flush()
-                return
-
-            if len(raw) > 32_000_000 and not raw.endswith(b"\n"):
-                reply = {"error": "request too long"}
-            else:
+            self.connection.settimeout(0.5)
+            first = True
+            while not mock._stopping:
                 try:
-                    req = json.loads(raw.decode("utf-8"))
-                except Exception:
-                    req = None
-                if not isinstance(req, dict):
-                    reply = {"error": "not a JSON object"}
-                else:
-                    reply = mock._handle_wire_request(req)
+                    raw = self.rfile.readline(40_000_000)
+                except socket.timeout:
+                    if first:
+                        return
+                    continue
+                first = False
+                if not raw:
+                    return
+                if mock._consume_disconnect():
+                    return
+                if mock._consume_malformed():
+                    self.wfile.write(b"{not valid json\n")
+                    self.wfile.flush()
+                    return
 
-            payload = (json.dumps(reply, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-            self.wfile.write(payload)
-            self.wfile.flush()
+                keepalive = False
+                req_id = None
+                if len(raw) > 32_000_000 and not raw.endswith(b"\n"):
+                    reply: dict[str, Any] = {"error": "request too long"}
+                else:
+                    try:
+                        req = json.loads(raw.decode("utf-8"))
+                    except Exception:
+                        req = None
+                    if not isinstance(req, dict):
+                        reply = {"error": "not a JSON object"}
+                    else:
+                        keepalive = bool(req.get("keepalive")) and mock.supports_keepalive
+                        req_id = req.get("req_id")
+                        reply = mock._handle_wire_request(req)
+                        if req_id is not None and "req_id" not in reply:
+                            reply = dict(reply)
+                            reply["req_id"] = req_id
+
+                payload = (json.dumps(reply, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+                self.wfile.write(payload)
+                self.wfile.flush()
+                if not keepalive:
+                    return
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
         finally:
@@ -531,6 +592,10 @@ class MockSearchServer:
         poll_interval: float = 0.01,
         propagate_batch_open: bool = True,
         settle_delay: float = 0.0,
+        supports_keepalive: bool = True,
+        supports_batch_sleep: bool = True,
+        supports_capture: bool = True,
+        native_diff: bool = False,
     ) -> None:
         self._owns_temp_dir = socket_path is None
         self.temp_dir = tempfile.mkdtemp(prefix="smcp-", dir="/tmp")
@@ -541,6 +606,7 @@ class MockSearchServer:
             raise ValueError(f"AF_UNIX socket path too long for macOS: {self.socket_path}")
 
         self._poll_interval = poll_interval
+        self._stopping = False
         self._state_lock = threading.RLock()
         self._conn_lock = threading.Lock()
 
@@ -563,6 +629,10 @@ class MockSearchServer:
         self.simulate_legacy_no_private = False
         self.propagate_batch_open = bool(propagate_batch_open)
         self.settle_delay = float(settle_delay)
+        self.supports_keepalive = bool(supports_keepalive)
+        self.supports_batch_sleep = bool(supports_batch_sleep)
+        self.supports_capture = bool(supports_capture)
+        self.native_diff = bool(native_diff)
         self.js_handler: Callable[[MockTab, str], Any] | None = None
         self.keys_stopped = 0
 
@@ -598,6 +668,7 @@ class MockSearchServer:
     def start(self) -> "MockSearchServer":
         if self._started:
             return self
+        self._stopping = False
         if os.path.exists(self.socket_path):
             os.unlink(self.socket_path)
         self._server = _UnixStreamServer(self.socket_path, _RequestHandler, self)
@@ -613,6 +684,7 @@ class MockSearchServer:
         return self
 
     def stop(self) -> None:
+        self._stopping = True
         if self._server is not None:
             try:
                 self._server.shutdown()
@@ -1214,41 +1286,356 @@ class MockSearchServer:
             if not isinstance(steps, list) or not steps:
                 return {"error": "a.batch needs steps"}
             keep_going = bool(req.get("keepGoing"))
+            if req.get("stopOnError") is False:
+                keep_going = True
+            auto_close = bool(req.get("autoClose"))
+            batch_observe = req.get("observe")
             batch_tab_id = req.get("id")
 
         results: list[dict[str, Any]] = []
         current_tab_id = batch_tab_id
+        opened_tab_id: str | None = None
+        stopped_idx: int | None = None
 
         for index, raw_step in enumerate(steps):
             if not isinstance(raw_step, dict):
                 results.append({"error": "not a step: invalid"})
-                return {"results": results, "stopped": index}
+                stopped_idx = index
+                break
             step = dict(raw_step)
+            optional = bool(step.get("optional"))
             if "id" not in step and current_tab_id is not None:
                 step["id"] = current_tab_id
             name = str(step.get("do") or "")
             if not name.startswith("a.") or name == "a.batch":
                 results.append({"error": f"not a step: {name}"})
-                return {"results": results, "stopped": index}
+                stopped_idx = index
+                break
+            if name == "a.sleep" and not self.supports_batch_sleep:
+                results.append({"error": f"not a step: {name}"})
+                stopped_idx = index
+                break
 
             step_delay = self._get_delay(name, step)
             if step_delay > 0:
                 time.sleep(step_delay)
 
-            with self._state_lock:
-                out = self._dispatch_single(name, step)
+            if name == "a.sleep":
+                secs = max(0.0, min(15.0, float(step.get("seconds", 1.0))))
+                if secs > 0:
+                    time.sleep(secs)
+                out: dict[str, Any] = {"ok": True, "slept": secs}
+            else:
+                with self._state_lock:
+                    out = self._dispatch_single(name, step)
+
+            if "error" in out and optional:
+                results.append({"ok": False, "skipped": True, "error": out["error"]})
+                continue
+
             results.append(out)
 
             if self.propagate_batch_open:
                 if name == "a.open" and "id" in out:
                     current_tab_id = out["id"]
-                elif name == "a.close" and "closed" in out and out["closed"] == current_tab_id:
-                    current_tab_id = None
+                    if opened_tab_id is None:
+                        opened_tab_id = out["id"]
+                elif name == "a.close" and "closed" in out:
+                    if out["closed"] == current_tab_id:
+                        current_tab_id = None
+                    if out["closed"] == opened_tab_id:
+                        opened_tab_id = None
 
             if "error" in out and not keep_going:
-                return {"results": results, "stopped": index}
+                stopped_idx = index
+                break
 
-        return {"results": results}
+        reply: dict[str, Any] = {"results": results}
+        if stopped_idx is not None:
+            reply["stopped"] = stopped_idx
+
+        with self._state_lock:
+            if batch_observe and batch_observe != "none" and current_tab_id is not None:
+                obs_tab = self.get_tab(current_tab_id)
+                if obs_tab is not None and self._visible(obs_tab):
+                    reply["observation"] = self._build_observation(obs_tab, str(batch_observe))
+            if auto_close and opened_tab_id is not None:
+                still = self.get_tab(opened_tab_id)
+                if still is not None and still.bench:
+                    self._tabs = [t for t in self._tabs if t.id != still.id]
+                    if self._active_id == still.id:
+                        non_bench = [t for t in self._tabs if not t.bench]
+                        self._active_id = non_bench[-1].id if non_bench else (self._tabs[-1].id if self._tabs else None)
+                    reply["autoClosed"] = True
+
+        return reply
+
+    def _build_observation(self, tab: MockTab, mode: str) -> dict[str, Any]:
+        """Build fused observation payload for `observe` (must be called with _state_lock held)."""
+        m = mode.strip().lower()
+        if m == "diff":
+            return self._do_read(tab, {"diff": True, "viewportOnly": True, "coords": False}, force_native_diff=True)
+        if m == "viewport":
+            return self._do_read(tab, {"viewportOnly": True, "coords": False})
+        if m == "all":
+            return self._do_read(tab, {"filter": "all", "coords": False})
+        if m == "text":
+            return self._do_text(tab, {})
+        if m == "reader":
+            return self._do_text(tab, {"mode": "reader"})
+        if m == "audit":
+            snap = self._do_read(tab, {"viewportOnly": True, "coords": False})
+            errs = [m_item for m_item in tab.console_messages if m_item.get("level") in ("error", "exception")]
+            failed = [r for r in tab.network_requests if r.get("failed") or (isinstance(r.get("status"), int) and r["status"] >= 400)]
+            snap["consoleErrors"] = len(errs)
+            snap["failedRequests"] = len(failed)
+            return snap
+        if m == "shot":
+            return self._do_shot(tab, {"scale": 0.5, "maxDim": 1280})
+        if m == "capture":
+            return self._do_capture(tab, {"annotate": True, "scale": 0.5, "maxDim": 1280})
+        return self._do_read(tab, {"viewportOnly": True, "coords": False})
+
+    def _attach_observe(self, out: dict[str, Any], tab: MockTab, req: dict[str, Any]) -> dict[str, Any]:
+        obs_mode = req.get("observe")
+        if obs_mode and str(obs_mode).strip().lower() != "none" and "error" not in out:
+            out = dict(out)
+            out["observation"] = self._build_observation(tab, str(obs_mode))
+        return out
+
+    def _do_read(self, tab: MockTab, req: dict[str, Any], *, force_native_diff: bool = False) -> dict[str, Any]:
+        show_all = req.get("filter") == "all"
+        default_max = 600 if show_all else 400
+        max_items = int(req["max"]) if isinstance(req.get("max"), (int, float)) and req["max"] > 0 else default_max
+        compact = bool(req.get("compact"))
+        viewport_only = bool(req.get("viewportOnly")) or compact
+        include_coords = False if (req.get("coords") is False or compact) else True
+
+        elements = tab.elements
+        scoped = False
+        if req.get("ref"):
+            scoped = True
+            root = tab.find_element(ref=str(req["ref"]))
+            if root is None:
+                return {"error": f"ref {req['ref']} is gone — read the page again"}
+            if root.children_refs:
+                allowed = set(root.children_refs)
+                elements = [e for e in tab.elements if e.ref in allowed]
+            else:
+                elements = [root]
+        elif req.get("selector"):
+            scoped = True
+            sel = str(req["selector"])
+            root = tab.find_element(selector=sel)
+            if root is None:
+                return {"error": f"no element matches selector: {sel}"}
+            if root.children_refs:
+                allowed = set(root.children_refs)
+                elements = [e for e in tab.elements if e.ref in allowed]
+            else:
+                elements = [root]
+
+        lines: list[str] = []
+        hidden_files: list[MockElement] = []
+        omitted_offscreen = 0
+        cut = False
+        for el in elements:
+            if el.role == "file" and el.hidden:
+                hidden_files.append(el)
+                continue
+            if el.hidden:
+                continue
+            if not show_all and el.role not in ACTIVE_ROLES and el.role not in ("heading", "dialog", "alert"):
+                continue
+            if viewport_only and el.offscreen:
+                omitted_offscreen += 1
+                continue
+            if len(lines) >= max_items:
+                cut = True
+                break
+            lines.append(el.format_line(focused_ref=tab.focused_ref, include_coords=include_coords))
+
+        for hf in hidden_files:
+            if len(lines) >= max_items:
+                cut = True
+                break
+            lines.append(hf.format_line(focused_ref=tab.focused_ref, include_coords=include_coords))
+
+        header = (
+            f"{tab.title} — {tab.url}\n"
+            f"viewport {tab.width}×{tab.height}, scrolled {tab.scroll_y} of {tab.max_scroll}"
+        )
+
+        want_native_diff = (self.native_diff or force_native_diff) and bool(req.get("diff")) and not scoped
+        if want_native_diff:
+            prev = tab.last_read_lines if tab.last_read_url == tab.url else None
+            tab.last_read_lines = list(lines)
+            tab.last_read_url = tab.url
+            if prev is not None:
+                prev_set = set(prev)
+                cur_set = set(lines)
+                added = [f"+ {ln}" for ln in lines if ln not in prev_set]
+                removed = [f"- {ln}" for ln in prev if ln not in cur_set]
+                changed = bool(added or removed)
+                diff_body = "\n".join(added + removed) if changed else "(no change)"
+                out_diff: dict[str, Any] = {
+                    "page": f"{header}\n{diff_body}",
+                    "count": len(lines),
+                    "tab": tab.id,
+                    "diff": True,
+                    "changed": changed,
+                }
+                if omitted_offscreen:
+                    out_diff["omittedOffscreen"] = omitted_offscreen
+                return out_diff
+
+        if not scoped:
+            tab.last_read_lines = list(lines)
+            tab.last_read_url = tab.url
+
+        page_text = header + ("\n" + "\n".join(lines) if lines else "")
+        if omitted_offscreen:
+            page_text += f"\n({omitted_offscreen} offscreen elements omitted)"
+        if cut:
+            page_text += f"\n… more than {max_items} — read a part with ref, or use find"
+
+        if not scoped and tab.frames:
+            for fr in tab.frames:
+                alias = fr.get("alias", "f1")
+                furl = str(fr.get("url", ""))[:80]
+                flines = fr.get("lines") or []
+                if flines:
+                    page_text += f"\n— in frame {alias} ({furl}):\n" + "\n".join(flines)
+
+        res: dict[str, Any] = {"page": page_text, "count": len(lines), "tab": tab.id}
+        if omitted_offscreen:
+            res["omittedOffscreen"] = omitted_offscreen
+        err_count = sum(1 for m in tab.console_messages if m.get("level") in ("error", "exception"))
+        net_failed = sum(
+            1 for r in tab.network_requests
+            if r.get("failed") or (isinstance(r.get("status"), int) and r["status"] >= 400)
+        )
+        if err_count:
+            res["errors"] = err_count
+        if net_failed:
+            res["netFailed"] = net_failed
+        if tab.dialogs:
+            res["dialogs"] = len(tab.dialogs)
+        return res
+
+    def _do_text(self, tab: MockTab, req: dict[str, Any]) -> dict[str, Any]:
+        if req.get("ref"):
+            el = tab.find_element(ref=str(req["ref"]))
+            if el is None:
+                return {"error": f"ref {req['ref']} is gone — read the page again"}
+            full = el.text or el.name or el.value
+        else:
+            full = tab.body_text
+        mode = str(req.get("mode") or "").strip().lower()
+        if mode == "reader":
+            full = f"# {tab.title}\n\n{full}"
+        limit = int(req["max"]) if isinstance(req.get("max"), (int, float)) and req["max"] > 0 else 60000
+        truncated = len(full) > limit
+        res: dict[str, Any] = {
+            "title": tab.title,
+            "url": tab.url,
+            "text": full[:limit] if truncated else full,
+            "truncated": truncated,
+            "tab": tab.id,
+        }
+        if mode == "reader":
+            res["mode"] = "reader"
+        return res
+
+    def _do_shot(self, tab: MockTab, req: dict[str, Any]) -> dict[str, Any]:
+        scale = max(0.1, min(1.0, float(req.get("scale", 1.0))))
+        if isinstance(req.get("regionNorm"), list) and len(req["regionNorm"]) == 4:
+            x0, y0, x1, y1 = [float(v) for v in req["regionNorm"]]
+            left = int(round(x0 / 1000.0 * tab.width))
+            top = int(round(y0 / 1000.0 * tab.height))
+            page_w = max(1, int(round((x1 - x0) / 1000.0 * tab.width)))
+            page_h = max(1, int(round((y1 - y0) / 1000.0 * tab.height)))
+            density = min(2.0 * scale, 2400.0 / max(page_w, page_h))
+        elif all(req.get(k) is not None for k in ("x", "y", "w", "h")):
+            left = int(round(float(req["x"])))
+            top = int(round(float(req["y"])))
+            page_w = max(1, int(round(float(req["w"]))))
+            page_h = max(1, int(round(float(req["h"]))))
+            density = min(2.0 * scale, 2400.0 / max(page_w, page_h))
+        elif req.get("ref") is not None or req.get("selector") is not None or req.get("match") is not None:
+            el, el_err = self._resolve_element(tab, req)
+            if el_err is not None or el is None:
+                return {"error": el_err or "nothing matched"}
+            left = max(0, el.x - el.width // 2)
+            top = max(0, el.y - el.height // 2)
+            page_w = max(1, el.width)
+            page_h = max(1, el.height)
+            density = min(scale, 2400.0 / max(page_w, page_h))
+        else:
+            left, top = 0, 0
+            page_w, page_h = tab.width, tab.height
+            density = min(scale, 2400.0 / max(page_w, page_h))
+
+        out_w = max(1, int(round(page_w * density)))
+        out_h = max(1, int(round(page_h * density)))
+        max_dim = req.get("maxDim")
+        if isinstance(max_dim, (int, float)) and max_dim > 0 and max(out_w, out_h) > max_dim:
+            factor = float(max_dim) / float(max(out_w, out_h))
+            out_w = max(1, int(round(out_w * factor)))
+            out_h = max(1, int(round(out_h * factor)))
+
+        fmt = str(req.get("format") or "jpeg").strip().lower()
+        if fmt not in ("jpeg", "webp"):
+            fmt = "jpeg"
+        img_bytes = _make_jpeg_bytes(self.shot_extra_bytes)
+        res: dict[str, Any] = {
+            "width": out_w,
+            "height": out_h,
+            "left": left,
+            "top": top,
+            "pageWidth": page_w,
+            "pageHeight": page_h,
+            "density": density,
+            "format": fmt,
+        }
+        if req.get("annotate"):
+            res["annotated"] = True
+        out_path = req.get("path")
+        if isinstance(out_path, str) and out_path.strip():
+            parent = os.path.dirname(out_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(out_path, "wb") as f:
+                f.write(img_bytes)
+            try:
+                os.chmod(out_path, 0o600)
+            except OSError:
+                pass
+            res["path"] = out_path
+            res["bytes"] = len(img_bytes)
+        else:
+            res["webp" if fmt == "webp" else "jpeg"] = base64.b64encode(img_bytes).decode("ascii")
+        return res
+
+    def _do_capture(self, tab: MockTab, req: dict[str, Any]) -> dict[str, Any]:
+        shot_req = dict(req)
+        shot_req.setdefault("annotate", True)
+        shot_req.setdefault("scale", 0.5)
+        shot_req.setdefault("maxDim", 1280)
+        shot_res = self._do_shot(tab, shot_req)
+        if "error" in shot_res:
+            return shot_res
+        read_req = {
+            "viewportOnly": True if req.get("viewportOnly") is None else bool(req.get("viewportOnly")),
+            "coords": False if req.get("coords") is None else bool(req.get("coords")),
+            "filter": req.get("filter") or "interactive",
+        }
+        read_res = self._do_read(tab, read_req)
+        merged = dict(shot_res)
+        merged["page"] = read_res.get("page", "")
+        merged["count"] = read_res.get("count", 0)
+        merged["tab"] = tab.id
+        return merged
 
     def _dispatch_single(self, verb: str, req: dict[str, Any]) -> dict[str, Any]:
         """Dispatch a single non-batch verb. Must be called with self._state_lock held."""
@@ -1384,7 +1771,7 @@ class MockSearchServer:
                 out["failure"] = tab.failure
             if tab.timeout:
                 out["timeout"] = True
-            return self._decorated(out, tab)
+            return self._attach_observe(self._decorated(out, tab), tab, req)
 
         if verb == "a.wait":
             tab = self._agent_tab(req)
@@ -1392,102 +1779,53 @@ class MockSearchServer:
                 return self._no_tab_error(req)
             selector = req.get("selector")
             text_q = req.get("text")
+            url_q = req.get("url")
+            gone = bool(req.get("gone"))
             idle = bool(req.get("idle"))
-            if not selector and not text_q and not idle:
+            if not selector and not text_q and not url_q and not idle:
                 return self._decorated(self._describe(tab), tab)
+            if isinstance(url_q, str) and url_q:
+                matched = url_q in tab.url
+                if (not matched) if gone else matched:
+                    return {"ok": True, "url": tab.url}
+                return {"error": "not there after the wait", "timeout": True}
             if isinstance(selector, str) and selector:
                 if "[[" in selector or selector.startswith("::"):
                     return {"error": f"SyntaxError: '{selector}' is not a valid selector."}
-                if selector.startswith(("#never", "#missing", ".missing")):
+                missing = selector.startswith(("#never", "#missing", ".missing"))
+                if gone:
+                    if missing or tab.find_element(selector=selector) is None:
+                        return {"ok": True, "gone": True}
+                    return {"error": "still there after the wait", "timeout": True}
+                if missing:
                     return {"error": "not there after the wait", "timeout": True}
                 return {"ok": True}
             if isinstance(text_q, str) and text_q:
                 haystack = " ".join(
                     [tab.title, tab.body_text] + [e.searchable_text() for e in tab.elements]
                 )
-                if text_q in haystack:
+                present = text_q in haystack
+                if gone:
+                    if not present:
+                        return {"ok": True, "gone": True}
+                    return {"error": "still there after the wait", "timeout": True}
+                if present:
                     return {"ok": True}
                 return {"error": "not there after the wait", "timeout": True}
             if idle:
                 if tab.idle_timeout:
                     return {"error": "the page kept loading or fetching for the whole wait", "timeout": True}
-                out: dict[str, Any] = {"ok": True, "idle": True}
+                out_w: dict[str, Any] = {"ok": True, "idle": True}
                 if tab.long_requests > 0:
-                    out["longRequests"] = tab.long_requests
-                return out
+                    out_w["longRequests"] = tab.long_requests
+                return out_w
             return {"ok": True}
 
         if verb == "a.read":
             tab = self._agent_tab(req)
             if tab is None:
                 return self._no_tab_error(req)
-            show_all = req.get("filter") == "all"
-            default_max = 600 if show_all else 400
-            max_items = int(req["max"]) if isinstance(req.get("max"), (int, float)) and req["max"] > 0 else default_max
-
-            elements = tab.elements
-            scoped = False
-            if req.get("ref"):
-                scoped = True
-                root = tab.find_element(ref=str(req["ref"]))
-                if root is None:
-                    return {"error": f"ref {req['ref']} is gone — read the page again"}
-                if root.children_refs:
-                    allowed = set(root.children_refs)
-                    elements = [e for e in tab.elements if e.ref in allowed]
-                else:
-                    elements = [root]
-            elif req.get("selector"):
-                scoped = True
-                sel = str(req["selector"])
-                root = tab.find_element(selector=sel)
-                if root is None:
-                    return {"error": f"no element matches selector: {sel}"}
-                if root.children_refs:
-                    allowed = set(root.children_refs)
-                    elements = [e for e in tab.elements if e.ref in allowed]
-                else:
-                    elements = [root]
-
-            lines: list[str] = []
-            hidden_files: list[MockElement] = []
-            cut = False
-            for el in elements:
-                if el.role == "file" and el.hidden:
-                    hidden_files.append(el)
-                    continue
-                if el.hidden:
-                    continue
-                if not show_all and el.role not in ACTIVE_ROLES and el.role not in ("heading", "dialog", "alert"):
-                    continue
-                if len(lines) >= max_items:
-                    cut = True
-                    break
-                lines.append(el.format_line(focused_ref=tab.focused_ref))
-
-            for hf in hidden_files:
-                if len(lines) >= max_items:
-                    cut = True
-                    break
-                lines.append(hf.format_line(focused_ref=tab.focused_ref))
-
-            header = (
-                f"{tab.title} — {tab.url}\n"
-                f"viewport {tab.width}×{tab.height}, scrolled {tab.scroll_y} of {tab.max_scroll}"
-            )
-            page_text = header + ("\n" + "\n".join(lines) if lines else "")
-            if cut:
-                page_text += f"\n… more than {max_items} — read a part with ref, or use find"
-
-            if not scoped and tab.frames:
-                for fr in tab.frames:
-                    alias = fr.get("alias", "f1")
-                    furl = str(fr.get("url", ""))[:80]
-                    flines = fr.get("lines") or []
-                    if flines:
-                        page_text += f"\n— in frame {alias} ({furl}):\n" + "\n".join(flines)
-
-            return {"page": page_text, "count": len(lines), "tab": tab.id}
+            return self._do_read(tab, req)
 
         if verb == "a.find":
             tab = self._agent_tab(req)
@@ -1523,22 +1861,7 @@ class MockSearchServer:
             tab = self._agent_tab(req)
             if tab is None:
                 return self._no_tab_error(req)
-            if req.get("ref"):
-                el = tab.find_element(ref=str(req["ref"]))
-                if el is None:
-                    return {"error": f"ref {req['ref']} is gone — read the page again"}
-                full = el.text or el.name or el.value
-            else:
-                full = tab.body_text
-            limit = int(req["max"]) if isinstance(req.get("max"), (int, float)) and req["max"] > 0 else 60000
-            truncated = len(full) > limit
-            return {
-                "title": tab.title,
-                "url": tab.url,
-                "text": full[:limit] if truncated else full,
-                "truncated": truncated,
-                "tab": tab.id,
-            }
+            return self._do_text(tab, req)
 
         if verb == "a.js":
             tab = self._agent_tab(req)
@@ -1583,7 +1906,7 @@ class MockSearchServer:
                     tab.history_index = len(tab.history) - 1
                     self._populate_tab_from_url(tab, dest)
                     out["navigated"] = {"url": tab.url, "title": tab.title, "timeout": False}
-            return self._decorated(out, tab)
+            return self._attach_observe(self._decorated(out, tab), tab, req)
 
         if verb == "a.hover":
             tab = self._agent_tab(req)
@@ -1592,7 +1915,7 @@ class MockSearchServer:
             _, pt, pt_err = self._resolve_point(tab, req)
             if pt_err is not None:
                 return {"error": pt_err}
-            return {"ok": True, "at": [pt[0], pt[1]]}
+            return self._attach_observe({"ok": True, "at": [pt[0], pt[1]]}, tab, req)
 
         if verb == "a.drag":
             tab = self._agent_tab(req)
@@ -1603,8 +1926,10 @@ class MockSearchServer:
                 to_req["ref"] = req["toRef"]
             if req.get("toX") is not None and req.get("toY") is not None:
                 to_req["x"], to_req["y"] = req["toX"], req["toY"]
+            if req.get("toNorm") is not None:
+                to_req["norm"] = req["toNorm"]
             if not to_req:
-                return {"error": "a.drag needs where to: toRef, or toX and toY"}
+                return {"error": "a.drag needs where to: toRef, toNorm, or toX and toY"}
             el_from, start, start_err = self._resolve_point(tab, req)
             if start_err is not None:
                 return {"error": start_err}
@@ -1612,8 +1937,10 @@ class MockSearchServer:
             if end_err is not None:
                 return {"error": end_err}
             if el_from is not None and el_from.draggable:
-                return self._decorated({"ok": True, "dropped": True, "note": None}, tab)
-            return self._decorated({"ok": True, "from": [start[0], start[1]], "to": [end[0], end[1]]}, tab)
+                return self._attach_observe(self._decorated({"ok": True, "dropped": True, "note": None}, tab), tab, req)
+            return self._attach_observe(
+                self._decorated({"ok": True, "from": [start[0], start[1]], "to": [end[0], end[1]]}, tab), tab, req
+            )
 
         if verb == "a.type":
             tab = self._agent_tab(req)
@@ -1622,7 +1949,7 @@ class MockSearchServer:
             typed = req.get("text")
             if not isinstance(typed, str):
                 return {"error": "a.type needs text"}
-            if req.get("ref") is not None or req.get("selector") is not None or req.get("x") is not None:
+            if any(req.get(k) is not None for k in ("ref", "selector", "match", "x", "norm")):
                 el, _, pt_err = self._resolve_point(tab, req)
                 if pt_err is not None:
                     return {"error": pt_err}
@@ -1635,33 +1962,30 @@ class MockSearchServer:
                 focused = tab.find_element(ref=tab.focused_ref)
                 if focused is not None:
                     focused.value += typed
-            return self._decorated({"ok": True, "typed": len(typed)}, tab)
+            return self._attach_observe(self._decorated({"ok": True, "typed": len(typed)}, tab), tab, req)
 
         if verb == "a.fill":
             tab = self._agent_tab(req)
             if tab is None:
                 return self._no_tab_error(req)
-            if req.get("ref") is None and req.get("selector") is None:
-                return {"error": "needs a ref or a selector"}
-            el = tab.find_element(ref=req.get("ref"), selector=req.get("selector"))
-            if el is None:
-                label = req.get("ref") or req.get("selector")
-                return {"error": f"ref {label} is gone — read the page again" if req.get("ref") else f"nothing matches {label}"}
+            el, el_err = self._resolve_element(tab, req)
+            if el_err is not None or el is None:
+                return {"error": el_err or "needs a ref, selector, or match"}
             if el.role == "file":
                 return {"error": "a file field: use upload"}
             val = req.get("value")
             tab.focused_ref = el.ref
             if el.role in ("checkbox", "radio"):
                 el.checked = val in (True, "true", "on", 1)
-                return {"ok": True, "checked": el.checked}
+                return self._attach_observe({"ok": True, "checked": el.checked}, tab, req)
             if el.role == "combobox":
                 sval = str(val)
                 if el.options and sval not in el.options:
                     return {"error": f"no option {sval} — there are: " + " | ".join(el.options)}
                 el.value = sval
-                return {"ok": True}
+                return self._attach_observe({"ok": True}, tab, req)
             el.value = "" if val is None else str(val)
-            return {"ok": True}
+            return self._attach_observe({"ok": True}, tab, req)
 
         if verb == "a.key":
             tab = self._agent_tab(req)
@@ -1690,7 +2014,7 @@ class MockSearchServer:
                                 "set to “Your tabs too”; type the text with computer type instead"
                             )
                         }
-            return self._decorated({"ok": True}, tab)
+            return self._attach_observe(self._decorated({"ok": True}, tab), tab, req)
 
         if verb == "a.scroll":
             tab = self._agent_tab(req)
@@ -1698,28 +2022,24 @@ class MockSearchServer:
                 return self._no_tab_error(req)
             dx = float(req.get("dx") or 0)
             dy = float(req.get("dy") or 0)
-            if req.get("ref") is not None or req.get("selector") is not None:
-                el = tab.find_element(ref=req.get("ref"), selector=req.get("selector"))
-                if el is None:
-                    label = req.get("ref") or req.get("selector")
-                    return {"error": f"ref {label} is gone — read the page again" if req.get("ref") else f"nothing matches {label}"}
+            if any(req.get(k) is not None for k in ("ref", "selector", "match")):
+                el, el_err = self._resolve_element(tab, req)
+                if el_err is not None or el is None:
+                    return {"error": el_err or "nothing matched"}
                 if dx == 0 and dy == 0:
                     el.offscreen = False
-                    return {"ok": True, "scrolled": "into view"}
+                    return self._attach_observe({"ok": True, "scrolled": "into view"}, tab, req)
             tab.scroll_x = max(0, tab.scroll_x + int(round(dx)))
             tab.scroll_y = max(0, min(tab.max_scroll, tab.scroll_y + int(round(dy))))
-            return {"ok": True, "scrollY": tab.scroll_y, "of": tab.max_scroll}
+            return self._attach_observe({"ok": True, "scrollY": tab.scroll_y, "of": tab.max_scroll}, tab, req)
 
         if verb == "a.focus":
             tab = self._agent_tab(req)
             if tab is None:
                 return self._no_tab_error(req)
-            if req.get("ref") is None and req.get("selector") is None:
-                return {"error": "needs a ref or a selector"}
-            el = tab.find_element(ref=req.get("ref"), selector=req.get("selector"))
-            if el is None:
-                label = req.get("ref") or req.get("selector")
-                return {"error": f"ref {label} is gone — read the page again" if req.get("ref") else f"nothing matches {label}"}
+            el, el_err = self._resolve_element(tab, req)
+            if el_err is not None or el is None:
+                return {"error": el_err or "needs a ref, selector, or match"}
             tab.focused_ref = el.ref
             return {"ok": True}
 
@@ -1730,58 +2050,35 @@ class MockSearchServer:
             files = req.get("files")
             if not isinstance(files, list) or not files:
                 return {"error": "upload needs files"}
-            if req.get("ref") is not None or req.get("selector") is not None:
-                el = tab.find_element(ref=req.get("ref"), selector=req.get("selector"))
-                if el is None:
-                    label = req.get("ref") or req.get("selector")
-                    return {"error": f"ref {label} is gone — read the page again" if req.get("ref") else f"nothing matches {label}"}
+            if any(req.get(k) is not None for k in ("ref", "selector", "match")):
+                el, el_err = self._resolve_element(tab, req)
+                if el_err is not None or el is None:
+                    return {"error": el_err or "nothing matched"}
                 if el.role == "file":
                     el.files = [str(f.get("name", "file")) for f in files if isinstance(f, dict)]
                     return {"ok": True, "files": len(files), "into": "field"}
                 return {"ok": True, "files": len(files), "into": "drop"}
-            if req.get("x") is not None and req.get("y") is not None:
+            if (req.get("x") is not None and req.get("y") is not None) or req.get("norm") is not None:
                 return {"ok": True, "files": len(files), "into": "drop"}
-            return {"error": "needs a ref or a selector"}
+            return {"error": "needs a ref, selector, or match"}
 
         if verb == "a.shot":
             tab = self._agent_tab(req)
             if tab is None:
                 return self._no_tab_error(req)
-            scale = max(0.1, min(1.0, float(req.get("scale", 1.0))))
-            if all(req.get(k) is not None for k in ("x", "y", "w", "h")):
-                left = int(round(float(req["x"])))
-                top = int(round(float(req["y"])))
-                page_w = max(1, int(round(float(req["w"]))))
-                page_h = max(1, int(round(float(req["h"]))))
-                density = min(2.0 * scale, 2400.0 / max(page_w, page_h))
-            elif req.get("ref") is not None or req.get("selector") is not None:
-                el = tab.find_element(ref=req.get("ref"), selector=req.get("selector"))
-                if el is None:
-                    label = req.get("ref") or req.get("selector")
-                    return {"error": f"ref {label} is gone — read the page again" if req.get("ref") else f"nothing matches {label}"}
-                left = max(0, el.x - el.width // 2)
-                top = max(0, el.y - el.height // 2)
-                page_w = max(1, el.width)
-                page_h = max(1, el.height)
-                density = min(scale, 2400.0 / max(page_w, page_h))
-            else:
-                left, top = 0, 0
-                page_w, page_h = tab.width, tab.height
-                density = min(scale, 2400.0 / max(page_w, page_h))
+            return self._do_shot(tab, req)
 
-            out_w = max(1, int(round(page_w * density)))
-            out_h = max(1, int(round(page_h * density)))
-            jpeg_bytes = _make_jpeg_bytes(self.shot_extra_bytes)
-            return {
-                "jpeg": base64.b64encode(jpeg_bytes).decode("ascii"),
-                "width": out_w,
-                "height": out_h,
-                "left": left,
-                "top": top,
-                "pageWidth": page_w,
-                "pageHeight": page_h,
-                "density": density,
-            }
+        if verb == "a.capture":
+            if not self.supports_capture:
+                return {"error": f"unknown command “{verb}”", "commands": list(ALL_VERBS)}
+            tab = self._agent_tab(req)
+            if tab is None:
+                return self._no_tab_error(req)
+            return self._do_capture(tab, req)
+
+        if verb == "a.sleep":
+            secs = max(0.0, min(15.0, float(req.get("seconds", 1.0))))
+            return {"ok": True, "slept": secs}
 
         if verb == "a.gif":
             frames = req.get("frames")
@@ -1843,9 +2140,9 @@ class MockSearchServer:
 
         return {"error": f"unknown command “{verb}”", "commands": list(ALL_VERBS)}
 
-    def _resolve_point(
+    def _resolve_element(
         self, tab: MockTab, req: dict[str, Any]
-    ) -> tuple[MockElement | None, tuple[int, int], str | None]:
+    ) -> tuple[MockElement | None, str | None]:
         if req.get("ref") is not None or req.get("selector") is not None:
             el = tab.find_element(ref=req.get("ref"), selector=req.get("selector"))
             if el is None:
@@ -1855,14 +2152,38 @@ class MockSearchServer:
                     if req.get("ref") is not None
                     else f"nothing matches {label}"
                 )
-                return None, (0, 0), msg
+                return None, msg
+            return el, None
+        if req.get("match") is not None:
+            return tab.match_element(
+                str(req["match"]),
+                role=req.get("role"),
+                nth=req.get("nth"),
+                exact=bool(req.get("exact")),
+            )
+        return None, "needs a ref or a selector"
+
+    def _resolve_point(
+        self, tab: MockTab, req: dict[str, Any]
+    ) -> tuple[MockElement | None, tuple[int, int], str | None]:
+        if any(req.get(k) is not None for k in ("ref", "selector", "match")):
+            el, el_err = self._resolve_element(tab, req)
+            if el_err is not None or el is None:
+                return None, (0, 0), el_err or "nothing matched"
             return el, (int(el.x), int(el.y)), None
+        if isinstance(req.get("norm"), list) and len(req["norm"]) == 2:
+            nx, ny = float(req["norm"][0]), float(req["norm"][1])
+            if not (0 <= nx <= 1000 and 0 <= ny <= 1000):
+                return None, (0, 0), f"norm [{nx:g}, {ny:g}] out of 0..1000 range"
+            x = int(round(nx / 1000.0 * tab.width))
+            y = int(round(ny / 1000.0 * tab.height))
+            return None, (x, y), None
         if req.get("x") is not None and req.get("y") is not None:
             x, y = float(req["x"]), float(req["y"])
             if not (0 <= x <= tab.width and 0 <= y <= tab.height):
                 return None, (0, 0), f"({x:g}, {y:g}) is outside the page's {tab.width}×{tab.height} — scroll first"
             return None, (int(round(x)), int(round(y))), None
-        return None, (0, 0), "needs a ref, or x and y"
+        return None, (0, 0), "needs a ref, match, norm, or x and y"
 
     def _eval_default_js(self, tab: MockTab, code: str) -> dict[str, Any]:
         stripped = code.strip().rstrip(";").strip()

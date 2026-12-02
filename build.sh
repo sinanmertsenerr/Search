@@ -50,10 +50,14 @@ MINIMUM="14.0"
 
 swift build -c "$CONFIG"
 BINARY=".build/$CONFIG/Search"
+GWEB_BINARY=".build/$CONFIG/gweb"
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BINARY" "$APP/Contents/MacOS/$NAME"
+if [ -x "$GWEB_BINARY" ]; then
+  cp "$GWEB_BINARY" "$APP/Contents/MacOS/gweb"
+fi
 
 # Symbols stay out of the app. The linker leaves every function's name and a
 # map back to the source in the binary — 15,000 entries, more than half of
@@ -65,6 +69,7 @@ if [ "$CONFIG" = "release" ]; then
   rm -rf "$APP.dSYM"
   dsymutil "$BINARY" -o "$APP.dSYM" 2>/dev/null || echo "no dSYM this time" >&2
   strip -x "$APP/Contents/MacOS/$NAME"
+  [ -f "$APP/Contents/MacOS/gweb" ] && strip -x "$APP/Contents/MacOS/gweb"
 fi
 
 # The icon, drawn fresh each time — it is thirty lines of Swift, not an asset
@@ -78,6 +83,7 @@ iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 # has it too.
 cp mcp/search_mcp.py "$APP/Contents/Resources/search_mcp.py"
 cp mcp/search_client.py "$APP/Contents/Resources/search_client.py"
+[ -f "skill/gemini-in-search/SKILL.md" ] && cp "skill/gemini-in-search/SKILL.md" "$APP/Contents/Resources/gemini-in-search-SKILL.md"
 rm -rf "$ICONSET"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
@@ -181,11 +187,17 @@ if [ -f "Search.provisionprofile" ]; then
   echo "passkeys: profile embedded"
 fi
 if [ -n "$IDENTITY" ]; then
+  if [ -f "$APP/Contents/MacOS/gweb" ]; then
+    codesign --force --timestamp --options runtime --sign "$IDENTITY" "$APP/Contents/MacOS/gweb"
+  fi
   codesign --force --deep --timestamp --options runtime \
     --entitlements "$ENTITLEMENTS" \
     --sign "$IDENTITY" "$APP"
   echo "signed as: $IDENTITY"
 else
+  if [ -f "$APP/Contents/MacOS/gweb" ]; then
+    codesign --force --sign - "$APP/Contents/MacOS/gweb" 2>/dev/null || true
+  fi
   codesign --force --deep --sign - "$APP" 2>/dev/null || true
   [ "$STEP" != "app" ] && echo "no Developer ID certificate found — the DMG will only open on this Mac" >&2
 fi

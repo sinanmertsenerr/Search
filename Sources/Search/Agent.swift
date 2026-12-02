@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import CoreText
 import ImageIO
 import UniformTypeIdentifiers
@@ -47,13 +48,37 @@ extension Bench {
     /// How long a verb may take before the bench answers for it.
     static func agentPatience(_ verb: String, _ request: [String: Any]) -> Double? {
         switch verb {
-        case "a.wait", "a.navigate", "a.open": return (request["seconds"] as? Double ?? 20) + 5
-        case "a.batch": return 170
-        default: return verb.hasPrefix("a.") ? 30 : nil
+        case "a.wait", "a.navigate", "a.open":
+            return max(5, (request["seconds"] as? Double ?? 20)) + 5
+        case "a.sleep":
+            let s = max(0, min(30, request["seconds"] as? Double ?? 0))
+            return s + 5
+        case "a.gif":
+            return 120
+        case "a.batch":
+            if let explicit = request["seconds"] as? Double, explicit > 0 {
+                return max(30, min(600, explicit))
+            }
+            let stepCount = (request["steps"] as? [[String: Any]])?.count ?? 0
+            let perStep = max(5, min(120, request["stepSeconds"] as? Double ?? 30))
+            return max(170, min(600, Double(stepCount) * perStep + 20))
+        default:
+            guard verb.hasPrefix("a.") else { return nil }
+            let waitMs = (request["waitMs"] as? Double) ?? Double(request["waitMs"] as? Int ?? 0)
+            if waitMs > 0 { return max(30, waitMs / 1000.0 + 25) }
+            return 30
         }
     }
 
-    /// Whether Claude may see and use a tab at all: one of its own, or at
+    /// Normalizes a step verb inside `a.batch`: accepts `"cmd"` or `"do"`,
+    /// with or without the `"a."` prefix (e.g. `"click"` -> `"a.click"`).
+    static func batchStepVerb(_ step: [String: Any]) -> String {
+        let raw = ((step["cmd"] as? String) ?? (step["do"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
+        guard !raw.isEmpty else { return "" }
+        return raw.hasPrefix("a.") ? raw : "a.\(raw)"
+    }
+
+    /// Whether the AI agent may see and use a tab at all: one of its own, or at
     /// "Your tabs too" one of yours that isn't private — and only while it
     /// shows a web page.
     func visible(_ tab: Tab, in browser: Browser) -> Bool {
@@ -75,12 +100,28 @@ extension Bench {
         return browser.tabs.first { $0.id.uuidString.lowercased().hasPrefix(ref) && visible($0, in: browser) }
     }
 
-    /// Ready to be read or used: awake, in a window so it is laid out, and
-    /// a page in front of someone as far as it can tell (see `engage`).
-    private func ready(_ tab: Tab) {
-        tab.wake()
+    /// Ready to be read or used: housed in a window BEFORE waking a sleeping
+    /// tab (so `Tab.continueLoadAndVerify` sees `view.window != nil` immediately
+    /// instead of deferring 20 ms), then engaged so WebKit runs at full speed.
+    /// Returns true if a sleeping tab just began waking up.
+    @discardableResult
+    private func ready(_ tab: Tab) -> Bool {
+        if tab.asleep { _ = tab.web }
         if tab.web.window == nil || Backstage.holds(tab.web) { house(tab, any: true) }
+        let woke = tab.wake()
         engage(tab)
+        return woke
+    }
+
+    /// Ensures `tab` is ready and, if it was asleep and just woke up, waits
+    /// for its restored document to finish loading before running `then`.
+    private func prepareReady(_ tab: Tab, ticket: Ticket, _ then: @escaping @MainActor () -> Void) {
+        let woke = ready(tab)
+        guard woke else { then(); return }
+        wait(for: tab, until: Date().addingTimeInterval(15), ticket: ticket) { _ in
+            guard !ticket.cancelled else { return }
+            then()
+        }
     }
 
     /// A page Claude works in, behaving as the one in front of you does.
@@ -189,7 +230,11 @@ extension Bench {
     /// Search's side of the page (Agent.page) asked one thing.
     private func page(_ verb: String, _ request: [String: Any], on tab: Tab, _ then: @escaping (Result<[String: Any], Agent.Failure>) -> Void) {
         var arguments: [String: Any] = ["verb": verb]
-        for key in ["filter", "ref", "query", "value", "dx", "dy", "x", "y", "max", "selector", "files", "toRef", "toX", "toY"] {
+        for key in [
+            "filter", "ref", "query", "value", "dx", "dy", "x", "y", "max", "selector", "files",
+            "toRef", "toX", "toY", "match", "role", "nth", "exact", "waitMs", "norm", "toNorm",
+            "viewportOnly", "coords", "compact", "includeRects", "mode",
+        ] {
             if let value = request[key] { arguments[key] = value }
         }
         // A ref from a frame of another site — f2.r7 — is that frame's r7:
@@ -235,32 +280,65 @@ extension Bench {
             Agent.farFrames(of: tab) { frames in
                 guard !frames.isEmpty else { then(.success(out)); return }
                 var arguments: [String: Any] = ["verb": verb]
-                for key in ["filter", "query", "max"] { if let value = request[key] { arguments[key] = value } }
+                for key in ["filter", "query", "max", "viewportOnly", "coords", "compact", "includeRects"] {
+                    if let value = request[key] { arguments[key] = value }
+                }
                 var parts = Array(repeating: [String](), count: frames.count)
+                var extraRects = Array(repeating: [[String: Any]](), count: frames.count)
                 var left = frames.count
+                @MainActor func finishFrame() {
+                    left -= 1
+                    guard left == 0 else { return }
+                    if verb == "a.find" {
+                        let found = (out["found"] as? [String] ?? []) + parts.flatMap { $0 }
+                        out["found"] = Array(found.prefix(request["max"] as? Int ?? 20))
+                    } else {
+                        var text = out["page"] as? String ?? ""
+                        for (n, frame) in frames.enumerated() where !parts[n].isEmpty {
+                            text += "\n— in frame \(frame.alias) (\(frame.info.request.url?.absoluteString.prefix(80) ?? "")):\n" + parts[n].joined(separator: "\n")
+                        }
+                        out["page"] = text
+                        let appendedRects = extraRects.flatMap { $0 }
+                        if !appendedRects.isEmpty {
+                            let existing = out["rects"] as? [[String: Any]] ?? []
+                            out["rects"] = existing + appendedRects
+                        }
+                    }
+                    then(.success(out))
+                }
                 for (index, frame) in frames.enumerated() {
                     self.runPage(verb, arguments, on: tab, in: frame.info) { result in
+                        let got: [String: Any] = (try? result.get()) ?? [:]
                         let lines: [String] = {
-                            guard case .success(let got) = result else { return [] }
                             if verb == "a.find" { return got["found"] as? [String] ?? [] }
                             return (got["page"] as? String ?? "").split(separator: "\n").dropFirst(2).map(String.init)
                         }()
+                        let rawRects = got["rects"] as? [[String: Any]] ?? []
+                        // Skip `_convertRect` IPC completely for empty/hidden cross-origin iframes.
+                        guard !lines.isEmpty || !rawRects.isEmpty else {
+                            finishFrame()
+                            return
+                        }
                         Agent.onPage(.zero, from: frame.info, in: tab.web) { origin in
                             let viewport = tab.web.bounds.size
                             parts[index] = lines.map { Agent.moved($0, to: frame.alias, by: origin.origin, within: viewport) }
-                            left -= 1
-                            guard left == 0 else { return }
-                            if verb == "a.find" {
-                                let found = (out["found"] as? [String] ?? []) + parts.flatMap { $0 }
-                                out["found"] = Array(found.prefix(request["max"] as? Int ?? 20))
-                            } else {
-                                var text = out["page"] as? String ?? ""
-                                for (n, frame) in frames.enumerated() where !parts[n].isEmpty {
-                                    text += "\n— in frame \(frame.alias) (\(frame.info.request.url?.absoluteString.prefix(80) ?? "")):\n" + parts[n].joined(separator: "\n")
+                            if !rawRects.isEmpty {
+                                extraRects[index] = rawRects.compactMap { item in
+                                    guard let ref = item["ref"] as? String,
+                                          let x = (item["x"] as? Double) ?? (item["x"] as? NSNumber)?.doubleValue,
+                                          let y = (item["y"] as? Double) ?? (item["y"] as? NSNumber)?.doubleValue,
+                                          let w = (item["w"] as? Double) ?? (item["w"] as? NSNumber)?.doubleValue,
+                                          let h = (item["h"] as? Double) ?? (item["h"] as? NSNumber)?.doubleValue else { return nil }
+                                    return [
+                                        "ref": "\(frame.alias).\(ref)",
+                                        "x": x + Double(origin.origin.x),
+                                        "y": y + Double(origin.origin.y),
+                                        "w": w,
+                                        "h": h,
+                                    ]
                                 }
-                                out["page"] = text
                             }
-                            then(.success(out))
+                            finishFrame()
                         }
                     }
                 }
@@ -268,12 +346,75 @@ extension Bench {
         }
     }
 
+    /// Reads the page (with optional `viewportOnly`, `coords`, `compact`,
+    /// `diff`, `includeRects`) while fetching console/network error counts &
+    /// WebMCP tools in parallel from `.page` world.
+    private func readPage(_ request: [String: Any], on tab: Tab, ticket: Ticket, _ then: @escaping ([String: Any]) -> Void) {
+        let compact = request["compact"] as? Bool == true
+        let viewportOnly = (request["viewportOnly"] as? Bool) ?? (compact ? true : false)
+        let coords = (request["coords"] as? Bool) ?? (compact ? false : true)
+        let diff = request["diff"] as? Bool == true
+        let filter = (request["filter"] as? String) ?? "interactive"
+        let selector = (request["selector"] as? String) ?? ""
+        var normReq = request
+        normReq["viewportOnly"] = viewportOnly
+        normReq["coords"] = coords
+
+        var readResult: Result<[String: Any], Agent.Failure>?
+        var statusResult: [String: Any]?
+        var finished = false
+
+        func combine() {
+            guard !finished, !ticket.cancelled, let readResult, let statusResult else { return }
+            finished = true
+            switch readResult {
+            case .failure(let error):
+                then(["error": error.said])
+            case .success(var out):
+                if out["error"] != nil {
+                    then(out)
+                    return
+                }
+                out["tab"] = Bench.short(tab)
+                out["errors"] = (statusResult["errors"] as? Int) ?? (statusResult["errors"] as? NSNumber)?.intValue ?? 0
+                out["netFailed"] = (statusResult["netFailed"] as? Int) ?? (statusResult["netFailed"] as? NSNumber)?.intValue ?? 0
+                out["dialogs"] = Agent.asked[tab.id]?.count ?? 0
+                if let webmcp = statusResult["webmcp"] as? [String], !webmcp.isEmpty {
+                    out["webmcp"] = webmcp
+                }
+                Agent.applyDiff(
+                    to: &out,
+                    tab: tab,
+                    filter: filter,
+                    viewportOnly: viewportOnly,
+                    selector: selector,
+                    coords: coords,
+                    diff: diff
+                )
+                then(out)
+            }
+        }
+
+        everywhere("a.read", normReq, on: tab) { result in
+            readResult = result
+            combine()
+        }
+        run(Agent.pageStatus, [:], on: tab, in: .page) { result in
+            switch result {
+            case .success(let dict): statusResult = dict
+            case .failure: statusResult = [:]
+            }
+            combine()
+        }
+    }
+
     func agent(_ verb: String, _ request: [String: Any], browser: Browser, ticket: Ticket, _ answer: @escaping ([String: Any]) -> Void) {
         let yours = browser.prefs.claude >= .yours
         let noTab: [String: Any] = ["error": yours
-            ? "no tab “\(request["id"] as? String ?? "")” Claude can use — see a.tabs (private tabs and extensions' pages are never Claude's)"
-            : "no tab — Claude can use only the tabs it opened; Settings › General › “Let Claude use Search” set to “Your tabs too” lets it use yours"]
+            ? "no tab “\(request["id"] as? String ?? "")” available to AI agents — see a.tabs (private tabs and extensions' pages are never exposed)"
+            : "no tab — AI agents can use only tabs they opened; Settings › General › “Let AI agents use Search” set to “Your tabs too” enables your tabs"]
         let reply: (Result<[String: Any], Agent.Failure>) -> Void = { result in
+            guard !ticket.cancelled else { return }
             switch result {
             case .success(let out): answer(out)
             case .failure(let error): answer(["error": error.said])
@@ -282,8 +423,8 @@ extension Bench {
 
         switch verb {
         case "a.tabs":
-            // Only what Claude may use: below “Your tabs too”, your tabs'
-            // addresses and titles are not its to see either.
+            // Only what AI agents may use: below “Your tabs too”, your tabs'
+            // addresses and titles are not exposed either.
             let seen = browser.tabs.filter { visible($0, in: browser) }
             answer(["tabs": seen.map(describe), "yours": yours, "level": browser.prefs.claude.title,
                     "others": browser.tabs.count - seen.count, "keysStopped": Agent.stopped])
@@ -300,50 +441,40 @@ extension Bench {
                                         privately: request["private"] as? Bool == true)
             if let size = Agent.size(request) { Agent.sizes[tab.id] = size }
             if request["show"] as? Bool == true, yours { browser.select(tab) } else { house(tab) }
-            if request["wait"] as? Bool == false { answer(describe(tab)); return }
-            wait(for: tab, until: Date().addingTimeInterval(request["seconds"] as? Double ?? 20), ticket: ticket) { [weak self] out in
-                answer(self?.decorated(out, tab) ?? out)
+            engage(tab)
+            if request["wait"] as? Bool == false {
+                answer(describe(tab))
+                return
+            }
+            wait(for: tab, until: Date().addingTimeInterval(Agent.double(request["seconds"]) ?? 20), ticket: ticket) { [weak self] out in
+                guard let self, !ticket.cancelled else { return }
+                self.withObserve(request, tab: tab, browser: browser, ticket: ticket, self.decorated(out, tab), answer)
             }
 
         case "a.show":
             guard yours else {
-                answer(["error": "showing a tab takes your window — only with “Let Claude use Search” set to “Your tabs too”"])
+                answer(["error": "showing a tab takes your window — only with “Let AI agents use Search” set to “Your tabs too”"])
                 return
             }
             guard let tab = agentTab(request, in: browser) else { answer(noTab); return }
-            // In your window: at its size, or at the size Claude gave the
-            // tab, in the middle of it (see StageView).
             browser.select(tab)
             answer(describe(tab))
 
         case "a.close":
             guard let tab = agentTab(request, in: browser) else { answer(noTab); return }
-            guard tab.bench else { answer(["error": "Claude closes only the tabs it opened"]); return }
+            guard tab.bench else { answer(["error": "AI agents can close only tabs they opened"]); return }
             browser.close(tab)
             forget(tab)
             answer(["closed": Bench.short(tab)])
 
         case "a.resize":
-            // A tab of Claude's at any size: a phone's, a tablet's, a wide
-            // screen's — in its room, or in front of you, where the stage
-            // shows it at that size in the middle of the page's place, as a
-            // browser's responsive design mode does (see StageView). A tab
-            // in front used to be refused, and a sized one brought there took
-            // your window's size: a click on Claude's tab, to watch its phone
-            // layout, was the end of the phone layout. Yours take the size of
-            // your window.
             guard let tab = agentTab(request, in: browser) else { answer(noTab); return }
             guard tab.bench else {
-                answer(["error": "only Claude's own tabs can be resized — yours follow your window; tabs_create opens one of Claude's at any size, as a phone with mobile"])
+                answer(["error": "only agent-opened tabs can be resized — yours follow your window; a.open creates a resizable tab (with mobile: true for phone UA)"])
                 return
             }
             guard let size = Agent.size(request) else { answer(["error": "a.resize needs width and height, 200 to 4000"]); return }
             Agent.sizes[tab.id] = size
-            // A phone's user agent, or the Mac's again. A page reads it as it
-            // loads — the server picks its markup by it, scripts decide once
-            // — so a change of it loads the page again, as Safari's Develop ›
-            // User Agent does: without that, the page was the one served to a
-            // Mac, at a phone's width.
             var reload = false
             let asPhone = !(tab.web.customUserAgent ?? "").isEmpty
             if let mobile = request["mobile"] as? Bool, mobile != asPhone {
@@ -359,12 +490,11 @@ extension Bench {
             }
             ready(tab)
             let front = tab.id == browser.activeID
-            // Answered once the page has laid itself out at its new size: the
-            // answer used to come before the page had heard of it, and what
-            // Claude read or pictured next could still be the old layout.
             let told: () -> Void = {
+                guard !ticket.cancelled else { return }
                 tab.web.callAsyncJavaScript(Agent.laidOut, arguments: [:], in: nil, in: Web.world) { result in
                     MainActor.assumeIsolated {
+                        guard !ticket.cancelled else { return }
                         let seen = ((try? result.get()) as? [Any])?.compactMap { ($0 as? NSNumber)?.intValue } ?? []
                         var out: [String: Any] = ["ok": true, "width": Int(size.width), "height": Int(size.height),
                                                   "mobile": !(tab.web.customUserAgent ?? "").isEmpty, "front": front, "reloaded": reload]
@@ -374,12 +504,13 @@ extension Bench {
                 }
             }
             guard reload else { return told() }
-            let limit = Date().addingTimeInterval(request["seconds"] as? Double ?? 20)
+            let limit = Date().addingTimeInterval(Agent.double(request["seconds"]) ?? 20)
             let mark = UUID().uuidString
             tab.web.evaluateJavaScript("window.__claudeOld = '\(mark)'", in: nil, in: Web.world) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self, !ticket.cancelled else { return }
                     Agent.clearWarm(tab.id)
+                    Agent.clearDiffCache(tab.id)
                     tab.reload()
                     self.arrived(tab, unmarked: mark, within: 1.5, ticket: ticket) { [weak self] in
                         self?.wait(for: tab, until: limit, ticket: ticket) { _ in told() }
@@ -398,7 +529,7 @@ extension Bench {
             }
             // No-op history moves return promptly instead of spinning `arrived()`.
             if (to == "back" && !tab.web.canGoBack) || (to == "forward" && !tab.web.canGoForward) {
-                answer(decorated(describe(tab), tab))
+                withObserve(request, tab: tab, browser: browser, ticket: ticket, decorated(describe(tab), tab), answer)
                 return
             }
             let shouldWait = request["wait"] as? Bool ?? true
@@ -414,10 +545,11 @@ extension Bench {
                     tab.web.callAsyncJavaScript("location.href = target;", arguments: ["target": target.absoluteString], in: nil, in: Web.world) { _ in }
                     var out = describe(tab)
                     out["url"] = target.absoluteString
-                    answer(decorated(out, tab))
+                    withObserve(request, tab: tab, browser: browser, ticket: ticket, decorated(out, tab), answer)
                     return
                 }
                 Agent.clearWarm(tab.id)
+                Agent.clearDiffCache(tab.id)
                 switch to {
                 case "back": tab.back()
                 case "forward": tab.forward()
@@ -429,7 +561,11 @@ extension Bench {
                 answer(decorated(describe(tab), tab))
                 return
             }
-            let limit = Date().addingTimeInterval(request["seconds"] as? Double ?? 20)
+            let limit = Date().addingTimeInterval(Agent.double(request["seconds"]) ?? 20)
+            let finishNav: ([String: Any]) -> Void = { [weak self] out in
+                guard let self, !ticket.cancelled else { return }
+                self.withObserve(request, tab: tab, browser: browser, ticket: ticket, self.decorated(out, tab), answer)
+            }
             if isHashOnly, let target = url {
                 tab.web.callAsyncJavaScript(Agent.hashNavigate, arguments: ["target": target.absoluteString], in: nil, in: Web.world) { [weak self] result in
                     MainActor.assumeIsolated {
@@ -437,28 +573,22 @@ extension Bench {
                         switch result {
                         case .success(let value):
                             if tab.loading || (tab.built?.isLoading ?? false) {
-                                self.wait(for: tab, until: limit, ticket: ticket) { [weak self] out in answer(self?.decorated(out, tab) ?? out) }
+                                self.wait(for: tab, until: limit, ticket: ticket, finishNav)
                                 return
                             }
                             var out = self.describe(tab)
                             if let resolved = (value as? [String: Any])?["url"] as? String, !resolved.isEmpty {
                                 out["url"] = resolved
                             }
-                            answer(self.decorated(out, tab))
+                            finishNav(out)
                         case .failure:
                             tab.go(to: target)
-                            self.wait(for: tab, until: limit, ticket: ticket) { [weak self] out in answer(self?.decorated(out, tab) ?? out) }
+                            self.wait(for: tab, until: limit, ticket: ticket, finishNav)
                         }
                     }
                 }
                 return
             }
-            // The page there now is marked, in Search's world, so the new one
-            // is known by not having the mark — even one that loads before
-            // anyone sees it loading, as a page from this Mac does. A mark of
-            // this call's own: back or forward can bring a page out of
-            // WebKit's back-forward cache with an older call's mark still on
-            // it, and a plain one had that page waited on for the whole cap.
             let mark = UUID().uuidString
             let beforeURL = currentURL
             tab.web.evaluateJavaScript("window.__claudeOld = '\(mark)'", in: nil, in: Web.world) { [weak self] _ in
@@ -466,376 +596,559 @@ extension Bench {
                     guard let self, !ticket.cancelled else { return }
                     let wasLoading = tab.loading || (tab.built?.isLoading ?? false)
                     Agent.clearWarm(tab.id)
+                    Agent.clearDiffCache(tab.id)
                     switch to {
                     case "back": tab.back()
                     case "forward": tab.forward()
                     case "reload": tab.reload()
-                    // Every file checked with the server, what a service
-                    // worker kept dropped: what a developer means after
-                    // changing a file (⇧⌘R).
                     case "hard": tab.hardReload()
-                    // The site's whole cache emptied first, for a server
-                    // that says a changed file hasn't changed.
                     case "empty": tab.reloadEmptied()
                     default: if let url { tab.go(to: url) }
                     }
                     if !wasLoading && to != "hard" && to != "empty" && (tab.loading || (tab.built?.isLoading ?? false)) {
-                        self.wait(for: tab, until: limit, ticket: ticket) { [weak self] out in answer(self?.decorated(out, tab) ?? out) }
+                        self.wait(for: tab, until: limit, ticket: ticket, finishNav)
                         return
                     }
                     self.arrived(tab, unmarked: mark, within: to == "empty" ? 5 : to == "hard" ? 3 : 1.5,
                                  movedFrom: (to == "back" || to == "forward") ? beforeURL : nil,
                                  ticket: ticket) { [weak self] in
-                        self?.wait(for: tab, until: limit, ticket: ticket) { [weak self] out in answer(self?.decorated(out, tab) ?? out) }
+                        self?.wait(for: tab, until: limit, ticket: ticket, finishNav)
                     }
                 }
             }
 
         case "a.wait":
             guard let tab = agentTab(request, in: browser) else { answer(noTab); return }
-            ready(tab)
-            let limit = Date().addingTimeInterval(request["seconds"] as? Double ?? 10)
-            let selector = request["selector"] as? String
-            let text = request["text"] as? String
-            let idle = request["idle"] as? Bool == true
-            guard selector != nil || text != nil || idle else {
-                wait(for: tab, until: limit, ticket: ticket) { [weak self] out in answer(self?.decorated(out, tab) ?? out) }
-                return
-            }
-            if idle {
-                var quiet: Date?
-                func pollIdle() {
+            prepareReady(tab, ticket: ticket) { [weak self] in
+                guard let self, !ticket.cancelled else { return }
+                let limit = Date().addingTimeInterval(Agent.double(request["seconds"]) ?? 10)
+                let selector = request["selector"] as? String
+                let text = request["text"] as? String
+                let urlPattern = request["url"] as? String
+                let gone = request["gone"] as? Bool == true
+                let idle = request["idle"] as? Bool == true
+                guard selector != nil || text != nil || urlPattern != nil || idle else {
+                    self.wait(for: tab, until: limit, ticket: ticket) { [weak self] out in
+                        guard let self, !ticket.cancelled else { return }
+                        answer(self.decorated(out, tab))
+                    }
+                    return
+                }
+                if idle {
+                    // Lazily install Agent.hook on user tabs so idle checks track real fetch/XHR activity.
+                    var quiet: Date?
+                    @MainActor func pollIdle() {
+                        guard !ticket.cancelled else { return }
+                        guard let web = tab.built else { answer(["error": "tab is gone"]); return }
+                        web.callAsyncJavaScript(Agent.idle, arguments: [:], in: nil, in: .page) { result in
+                            MainActor.assumeIsolated {
+                                guard !ticket.cancelled else { return }
+                                switch result {
+                                case .success(let value) where (value as? [String: Any])?["idle"] as? Bool == true:
+                                    // Idle is idle for half a second, not between two requests.
+                                    if let since = quiet, Date().timeIntervalSince(since) >= 0.5 {
+                                        var out: [String: Any] = ["ok": true, "idle": true]
+                                        if let long = (value as? [String: Any])?["long"] as? Int, long > 0 { out["longRequests"] = long }
+                                        answer(out)
+                                        return
+                                    }
+                                    if quiet == nil { quiet = Date() }
+                                default: quiet = nil
+                                }
+                                guard Date() < limit else { answer(["error": "the page kept loading or fetching for the whole wait", "timeout": true]); return }
+                                let work = DispatchWorkItem { pollIdle() }
+                                ticket.onCancel { work.cancel() }
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: work)
+                            }
+                        }
+                    }
+                    if let web = tab.built {
+                        web.callAsyncJavaScript(Agent.ensureHook, arguments: [:], in: nil, in: .page) { _ in
+                            MainActor.assumeIsolated { pollIdle() }
+                        }
+                    } else {
+                        answer(["error": "tab is gone"])
+                    }
+                    return
+                }
+                let waitId = UUID().uuidString
+                ticket.onCancel { [weak tab] in
+                    guard let web = tab?.built else { return }
+                    web.callAsyncJavaScript("if (window.__claudeCancelWait) window.__claudeCancelWait(id);", arguments: ["id": waitId], in: nil, in: Web.world) { _ in }
+                }
+                var checkedOnce = false
+                @MainActor func watch() {
                     guard !ticket.cancelled else { return }
-                    guard let web = tab.built else { answer(["error": "tab is gone"]); return }
-                    web.callAsyncJavaScript(Agent.idle, arguments: [:], in: nil, in: .page) { result in
+                    let remaining = limit.timeIntervalSinceNow
+                    if checkedOnce && remaining <= 0 {
+                        let msg = gone ? "still present after the wait" : (urlPattern != nil ? "URL did not match after the wait" : "not there after the wait")
+                        answer(["error": msg, "timeout": true])
+                        return
+                    }
+                    checkedOnce = true
+                    // Fast Swift-side check for URL substring when no DOM predicate is combined.
+                    if let urlPattern, selector == nil, text == nil, !gone,
+                       let current = (tab.built?.url ?? tab.address)?.absoluteString,
+                       current.contains(urlPattern) {
+                        answer(["ok": true, "url": current])
+                        return
+                    }
+                    guard let web = tab.built else {
+                        answer(["error": "tab is gone"])
+                        return
+                    }
+                    let sliceMs = remaining > 0 ? max(1, Int(min(remaining, 5.0) * 1000)) : 0
+                    web.callAsyncJavaScript(
+                        Agent.watchPresent,
+                        arguments: [
+                            "selector": selector ?? "",
+                            "text": text ?? "",
+                            "urlPattern": urlPattern ?? "",
+                            "gone": gone,
+                            "waitId": waitId,
+                            "timeoutMs": sliceMs,
+                        ],
+                        in: nil,
+                        in: Web.world
+                    ) { result in
                         MainActor.assumeIsolated {
                             guard !ticket.cancelled else { return }
                             switch result {
-                            case .success(let value) where (value as? [String: Any])?["idle"] as? Bool == true:
-                                // Idle is idle for half a second, not between two requests.
-                                if let since = quiet, Date().timeIntervalSince(since) >= 0.5 {
-                                    var out: [String: Any] = ["ok": true, "idle": true]
-                                    // Open longer than a page's request takes: a
-                                    // stream, a long poll — not waited on, and said.
-                                    if let long = (value as? [String: Any])?["long"] as? Int, long > 0 { out["longRequests"] = long }
-                                    answer(out)
+                            case .success(let value):
+                                if let dict = value as? [String: Any] {
+                                    if dict["found"] as? Bool == true {
+                                        var out: [String: Any] = ["ok": true]
+                                        if let u = dict["url"] as? String { out["url"] = u }
+                                        answer(out)
+                                        return
+                                    }
+                                    if let err = dict["syntaxError"] as? String { answer(["error": err]); return }
+                                } else if value as? Bool == true {
+                                    answer(["ok": true])
                                     return
                                 }
-                                if quiet == nil { quiet = Date() }
-                            default: quiet = nil
+                                guard Date() < limit else {
+                                    let msg = gone ? "still present after the wait" : (urlPattern != nil ? "URL did not match after the wait" : "not there after the wait")
+                                    answer(["error": msg, "timeout": true])
+                                    return
+                                }
+                                watch()
+                            case .failure(let error):
+                                let msg = Agent.said(error)
+                                if msg.contains("SyntaxError") { answer(["error": msg]); return }
+                                guard Date() < limit else {
+                                    answer(["error": "not there after the wait", "timeout": true])
+                                    return
+                                }
+                                let retry = DispatchWorkItem { watch() }
+                                ticket.onCancel { retry.cancel() }
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: retry)
                             }
-                            guard Date() < limit else { answer(["error": "the page kept loading or fetching for the whole wait", "timeout": true]); return }
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { pollIdle() }
                         }
                     }
                 }
-                pollIdle()
+                watch()
+            }
+
+        case "a.sleep":
+            let seconds = max(0, min(30, Agent.double(request["seconds"]) ?? 0))
+            if seconds <= 0 {
+                answer(["ok": true, "slept": 0.0])
                 return
             }
-            var checkedOnce = false
-            func watch() {
+            let work = DispatchWorkItem {
                 guard !ticket.cancelled else { return }
-                let remaining = limit.timeIntervalSinceNow
-                if checkedOnce && remaining <= 0 {
-                    answer(["error": "not there after the wait", "timeout": true])
-                    return
-                }
-                checkedOnce = true
-                guard let web = tab.built else {
-                    answer(["error": "tab is gone"])
-                    return
-                }
-                let sliceMs = remaining > 0 ? max(1, Int(min(remaining, 5.0) * 1000)) : 0
-                web.callAsyncJavaScript(
-                    Agent.watchPresent,
-                    arguments: ["selector": selector ?? "", "text": text ?? "", "timeoutMs": sliceMs],
-                    in: nil,
-                    in: Web.world
-                ) { result in
-                    MainActor.assumeIsolated {
-                        guard !ticket.cancelled else { return }
-                        switch result {
-                        case .success(let value):
-                            if let dict = value as? [String: Any] {
-                                if dict["found"] as? Bool == true { answer(["ok": true]); return }
-                                if let err = dict["syntaxError"] as? String { answer(["error": err]); return }
-                            } else if value as? Bool == true {
-                                answer(["ok": true])
-                                return
-                            }
-                            guard Date() < limit else {
-                                answer(["error": "not there after the wait", "timeout": true])
-                                return
-                            }
-                            watch()
-                        case .failure(let error):
-                            let msg = Agent.said(error)
-                            // A selector that can't be read never will be.
-                            if msg.contains("SyntaxError") { answer(["error": msg]); return }
-                            // Navigation or frame swap interrupted JS — retry until deadline.
-                            guard Date() < limit else {
-                                answer(["error": "not there after the wait", "timeout": true])
-                                return
-                            }
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { watch() }
+                answer(["ok": true, "slept": seconds])
+            }
+            ticket.onCancel { work.cancel() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
+
+        case "a.read":
+            guard let tab = agentTab(request, in: browser) else { answer(noTab); return }
+            prepareReady(tab, ticket: ticket) { [weak self] in
+                guard let self, !ticket.cancelled else { return }
+                self.readPage(request, on: tab, ticket: ticket, answer)
+            }
+
+        case "a.find", "a.text", "a.fill", "a.scroll", "a.focus", "a.upload":
+            guard let tab = agentTab(request, in: browser) else { answer(noTab); return }
+            prepareReady(tab, ticket: ticket) { [weak self] in
+                guard let self, !ticket.cancelled else { return }
+                (verb == "a.find" ? self.everywhere : self.page)(verb, request, tab) { result in
+                    guard !ticket.cancelled else { return }
+                    switch result {
+                    case .failure(let error):
+                        answer(["error": error.said])
+                    case .success(var out):
+                        if out["error"] == nil, verb == "a.text" {
+                            out["tab"] = Bench.short(tab)
+                            answer(out)
+                            return
                         }
+                        if out["error"] == nil, verb == "a.fill" || verb == "a.scroll" {
+                            self.withObserve(request, tab: tab, browser: browser, ticket: ticket, out, answer)
+                            return
+                        }
+                        answer(out)
                     }
                 }
-            }
-            watch()
-
-        case "a.read", "a.find", "a.text", "a.fill", "a.scroll", "a.focus", "a.upload":
-            guard let tab = agentTab(request, in: browser) else { answer(noTab); return }
-            ready(tab)
-            (verb == "a.read" || verb == "a.find" ? everywhere : page)(verb, request, tab) { result in
-                if case .success(var out) = result, out["error"] == nil, verb == "a.read" || verb == "a.text" {
-                    out["tab"] = Bench.short(tab)
-                    answer(out)
-                    return
-                }
-                reply(result)
             }
 
         case "a.click", "a.hover":
             guard let tab = agentTab(request, in: browser) else { answer(noTab); return }
-            ready(tab)
-            point(on: tab, request) { [weak self] spot, found in
-                guard let self else { return }
-                guard let spot else { answer(["error": found["error"] as? String ?? "nowhere to click"]); return }
-                if verb == "a.hover" {
-                    self.mouse(tab.web, at: spot, kinds: [.mouseMoved], clicks: 1, mods: [])
-                    // Answered once the page has had it: the next look finds
-                    // the menu the hover opened. A page in your window while
-                    // Search isn't in front takes no hover from WebKit — the
-                    // window isn't key — so it is told the pointer's events
-                    // itself: a menu opened by script opens, one made of CSS
-                    // :hover alone can't, and the answer says so.
-                    Agent.afterMouse(tab.web) {
-                        self.run(Agent.hoverCheck, ["x": found["x"] ?? 0, "y": found["y"] ?? 0], on: tab, in: .page) { result in
-                            var out: [String: Any] = ["ok": true, "at": found["at"] ?? []]
-                            if case .success(let seen) = result, seen["hovered"] as? Bool == false {
-                                out["note"] = "Search's window isn't in front, so this page of yours can't be given CSS :hover — it heard the pointer's events; a menu that opens with CSS alone may stay shut (a tab of Claude's own has no such limit)"
+            prepareReady(tab, ticket: ticket) { [weak self] in
+                guard let self, !ticket.cancelled else { return }
+                self.point(on: tab, request) { [weak self] spot, found in
+                    guard let self, !ticket.cancelled else { return }
+                    guard let spot else { answer(["error": found["error"] as? String ?? "nowhere to click"]); return }
+                    if verb == "a.hover" {
+                        self.mouse(tab.web, at: spot, kinds: [.mouseMoved], clicks: 1, mods: [])
+                        Agent.afterMouse(tab.web) {
+                            guard !ticket.cancelled else { return }
+                            self.run(Agent.hoverCheck, ["x": found["x"] ?? 0, "y": found["y"] ?? 0], on: tab, in: .page) { result in
+                                guard !ticket.cancelled else { return }
+                                var out: [String: Any] = ["ok": true, "at": found["at"] ?? []]
+                                if case .success(let seen) = result, seen["hovered"] as? Bool == false {
+                                    out["note"] = "Search's window isn't in front, so this user tab can't be given CSS :hover — it heard the pointer's events; a menu that opens with CSS alone may stay shut (an agent-opened tab has no such limit)"
+                                }
+                                answer(out)
                             }
-                            answer(out)
+                        }
+                        return
+                    }
+                    if let options = found["select"] as? [String] {
+                        answer(["error": "that is a select — choose with a.fill (ref \(found["selectRef"] ?? "?")) and one of: " + options.joined(separator: " | ")])
+                        return
+                    }
+                    let button = request["button"] as? String ?? "left"
+                    let mods = Agent.flags(request["mods"])
+                    if button == "right" {
+                        self.run(Agent.contextMenu, ["x": found["x"] ?? 0, "y": found["y"] ?? 0], on: tab, in: .page) { _ in
+                            guard !ticket.cancelled else { return }
+                            self.withObserve(request, tab: tab, browser: browser, ticket: ticket, ["ok": true, "at": found["at"] ?? []], answer)
+                        }
+                        return
+                    }
+                    let count = button == "double" ? 2 : button == "triple" ? 3 : 1
+                    let shouldSettle = request["settle"] as? Bool ?? true
+                    let press = { (at: NSPoint, found: [String: Any]) in
+                        guard !ticket.cancelled else { return }
+                        for n in 1...count {
+                            self.mouse(tab.web, at: at, kinds: [.leftMouseDown, .leftMouseUp], clicks: n, mods: mods)
+                        }
+                        var out: [String: Any] = ["ok": true, "at": found["at"] ?? []]
+                        if let ref = found["ref"] as? String { out["ref"] = ref }
+                        if let note = found["note"] as? String { out["note"] = note }
+                        self.settled(tab, out, wait: shouldSettle, flushMouse: true, ticket: ticket) { [weak self] settledOut in
+                            guard let self, !ticket.cancelled else { return }
+                            self.withObserve(request, tab: tab, browser: browser, ticket: ticket, settledOut, answer)
                         }
                     }
-                    return
-                }
-                // A select's list is AppKit's menu, which holds the whole app
-                // until someone picks from it: chosen with a.fill instead.
-                if let options = found["select"] as? [String] {
-                    answer(["error": "that is a select — choose with form_input (ref \(found["selectRef"] ?? "?")) and one of: " + options.joined(separator: " | ")])
-                    return
-                }
-                let button = request["button"] as? String ?? "left"
-                let mods = Agent.flags(request["mods"])
-                if button == "right" {
-                    // A real right-click opens a menu the same way: the page
-                    // hears the events instead.
-                    self.run(Agent.contextMenu, ["x": found["x"] ?? 0, "y": found["y"] ?? 0], on: tab, in: .page) { _ in
-                        answer(["ok": true, "at": found["at"] ?? []])
+                    self.mouse(tab.web, at: spot, kinds: [.mouseMoved], clicks: 1, mods: mods)
+                    // Skip the expensive 2nd `a.point` + `afterMouse` round-trip unless `recheck: true` is explicitly requested.
+                    let recheck = request["recheck"] as? Bool == true
+                    guard recheck, (request["ref"] != nil || request["selector"] != nil || request["match"] != nil || request["role"] != nil) else {
+                        press(spot, found)
+                        return
                     }
-                    return
-                }
-                let count = button == "double" ? 2 : button == "triple" ? 3 : 1
-                let shouldSettle = request["settle"] as? Bool ?? true
-                let press = { (at: NSPoint, found: [String: Any]) in
-                    for n in 1...count {
-                        self.mouse(tab.web, at: at, kinds: [.leftMouseDown, .leftMouseUp], clicks: n, mods: mods)
-                    }
-                    var out: [String: Any] = ["ok": true, "at": found["at"] ?? []]
-                    if let note = found["note"] as? String { out["note"] = note }
-                    self.settled(tab, out, wait: shouldSettle, flushMouse: !shouldSettle, ticket: ticket, answer)
-                }
-                // The pointer arrives first, as a hand's does — and what that
-                // sets off can move the target: a menu open from the last
-                // hover closes, and a button below it rises. An element named
-                // by ref or selector is looked for again once the page has
-                // had the move, and pressed where it is now.
-                self.mouse(tab.web, at: spot, kinds: [.mouseMoved], clicks: 1, mods: mods)
-                guard request["ref"] != nil || request["selector"] != nil else { press(spot, found); return }
-                Agent.afterMouse(tab.web) {
-                    self.point(on: tab, request) { again, refound in
-                        guard let again else { press(spot, found); return }
-                        if hypot(again.x - spot.x, again.y - spot.y) > 1 {
-                            self.mouse(tab.web, at: again, kinds: [.mouseMoved], clicks: 1, mods: mods)
+                    Agent.afterMouse(tab.web) {
+                        guard !ticket.cancelled else { return }
+                        var recheckReq = request
+                        recheckReq["waitMs"] = 0
+                        self.point(on: tab, recheckReq) { again, refound in
+                            guard !ticket.cancelled else { return }
+                            guard let again else { press(spot, found); return }
+                            if hypot(again.x - spot.x, again.y - spot.y) > 1 {
+                                self.mouse(tab.web, at: again, kinds: [.mouseMoved], clicks: 1, mods: mods)
+                            }
+                            press(again, refound)
                         }
-                        press(again, refound)
                     }
                 }
             }
 
         case "a.drag":
             guard let tab = agentTab(request, in: browser) else { answer(noTab); return }
-            ready(tab)
-            var to: [String: Any] = [:]
-            if let ref = request["toRef"] { to["ref"] = ref }
-            if let x = request["toX"], let y = request["toY"] { to["x"] = x; to["y"] = y }
-            guard !to.isEmpty else { answer(["error": "a.drag needs where to: toRef, or toX and toY"]); return }
-            point(on: tab, request) { [weak self] start, from in
-                guard let self, let start else { answer(["error": from["error"] as? String ?? "nowhere to start"]); return }
-                self.point(on: tab, to) { end, onto in
-                    guard let end else { answer(["error": onto["error"] as? String ?? "nowhere to drop"]); return }
-                    // What the page lets be dragged the HTML way — a link, a
-                    // picture, anything draggable — would start AppKit's own
-                    // drag, which follows the real pointer and drops wherever
-                    // it is, in any app. The page is told the drag instead.
-                    let shouldSettle = request["settle"] as? Bool ?? true
-                    if from["draggable"] as? Bool == true {
-                        let arguments: [String: Any] = ["x": from["x"] ?? 0, "y": from["y"] ?? 0, "toX": onto["x"] ?? 0, "toY": onto["y"] ?? 0]
-                        self.page("a.dnd", arguments, on: tab) { result in
-                            if case .success(let out) = result { self.settled(tab, out, wait: shouldSettle, ticket: ticket, answer) } else { reply(result) }
+            prepareReady(tab, ticket: ticket) { [weak self] in
+                guard let self, !ticket.cancelled else { return }
+                var to: [String: Any] = [:]
+                if let ref = request["toRef"] { to["ref"] = ref }
+                if let x = request["toX"], let y = request["toY"] { to["x"] = x; to["y"] = y }
+                if let toNorm = request["toNorm"] { to["norm"] = toNorm }
+                guard !to.isEmpty else { answer(["error": "a.drag needs where to: toRef, toNorm, or toX and toY"]); return }
+                self.point(on: tab, request) { [weak self] start, from in
+                    guard let self, !ticket.cancelled else { return }
+                    guard let start else { answer(["error": from["error"] as? String ?? "nowhere to start"]); return }
+                    self.point(on: tab, to) { end, onto in
+                        guard !ticket.cancelled else { return }
+                        guard let end else { answer(["error": onto["error"] as? String ?? "nowhere to drop"]); return }
+                        let shouldSettle = request["settle"] as? Bool ?? true
+                        if from["draggable"] as? Bool == true {
+                            let arguments: [String: Any] = ["x": from["x"] ?? 0, "y": from["y"] ?? 0, "toX": onto["x"] ?? 0, "toY": onto["y"] ?? 0]
+                            self.page("a.dnd", arguments, on: tab) { result in
+                                guard !ticket.cancelled else { return }
+                                if case .success(let out) = result { self.settled(tab, out, wait: shouldSettle, ticket: ticket, answer) } else { reply(result) }
+                            }
+                            return
                         }
-                        return
+                        let steps = 12
+                        self.mouse(tab.web, at: start, kinds: [.mouseMoved, .leftMouseDown], clicks: 1, mods: [])
+                        for n in 1...steps {
+                            let t = CGFloat(n) / CGFloat(steps)
+                            let spot = NSPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
+                            self.mouse(tab.web, at: spot, kinds: [.leftMouseDragged], clicks: 1, mods: [])
+                        }
+                        self.mouse(tab.web, at: end, kinds: [.leftMouseUp], clicks: 1, mods: [])
+                        self.settled(tab, ["ok": true, "from": from["at"] ?? [], "to": onto["at"] ?? []], wait: shouldSettle, flushMouse: true, ticket: ticket, answer)
                     }
-                    let steps = 12
-                    self.mouse(tab.web, at: start, kinds: [.mouseMoved, .leftMouseDown], clicks: 1, mods: [])
-                    for n in 1...steps {
-                        let t = CGFloat(n) / CGFloat(steps)
-                        let spot = NSPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
-                        self.mouse(tab.web, at: spot, kinds: [.leftMouseDragged], clicks: 1, mods: [])
-                    }
-                    self.mouse(tab.web, at: end, kinds: [.leftMouseUp], clicks: 1, mods: [])
-                    self.settled(tab, ["ok": true, "from": from["at"] ?? [], "to": onto["at"] ?? []], wait: shouldSettle, flushMouse: !shouldSettle, ticket: ticket, answer)
                 }
             }
 
         case "a.type":
             guard let tab = agentTab(request, in: browser) else { answer(noTab); return }
             guard let text = request["text"] as? String else { answer(["error": "a.type needs text"]); return }
-            ready(tab)
-            let keys = request["keys"] as? Bool == true
-            let shouldSettle = request["settle"] as? Bool ?? true
-            let go = { [weak self] (note: Any?) in
-                guard let self else { return }
-                self.typeText(text, into: tab.web, keys: keys) {
-                    var out: [String: Any] = ["ok": true, "typed": text.count]
-                    if let note { out["note"] = note }
-                    self.settled(tab, out, wait: shouldSettle, ticket: ticket, answer)
+            prepareReady(tab, ticket: ticket) { [weak self] in
+                guard let self, !ticket.cancelled else { return }
+                let keys = request["keys"] as? Bool == true
+                let shouldSettle = request["settle"] as? Bool ?? true
+                let go = { [weak self] (note: Any?) in
+                    guard let self, !ticket.cancelled else { return }
+                    self.typeText(text, into: tab.web, keys: keys, ticket: ticket) {
+                        guard !ticket.cancelled else { return }
+                        var out: [String: Any] = ["ok": true, "typed": text.count]
+                        if let note { out["note"] = note }
+                        self.settled(tab, out, wait: shouldSettle, ticket: ticket) { [weak self] settledOut in
+                            guard let self, !ticket.cancelled else { return }
+                            self.withObserve(request, tab: tab, browser: browser, ticket: ticket, settledOut, answer)
+                        }
+                    }
                 }
-            }
-            guard request["ref"] != nil || request["selector"] != nil || request["x"] != nil else { go(nil); return }
-            // Into a field: clicked first, as a hand would, so the page sees focus.
-            point(on: tab, request) { [weak self] spot, found in
-                guard let self, let spot else { answer(["error": found["error"] as? String ?? "no field"]); return }
-                if found["select"] != nil { answer(["error": "that is a select — choose with form_input"]); return }
-                self.mouse(tab.web, at: spot, kinds: [.leftMouseDown, .leftMouseUp], clicks: 1, mods: [])
-                go(found["note"] as? String)
+                let hasTarget = request["ref"] != nil || request["selector"] != nil || request["match"] != nil
+                    || request["role"] != nil || request["x"] != nil || request["norm"] != nil
+                guard hasTarget else { go(nil); return }
+                // Into a field: click first, then flush pending mouse events so focus lands before insertText.
+                self.point(on: tab, request) { [weak self] spot, found in
+                    guard let self, !ticket.cancelled else { return }
+                    guard let spot else { answer(["error": found["error"] as? String ?? "no field"]); return }
+                    if found["select"] != nil { answer(["error": "that is a select — choose with a.fill"]); return }
+                    self.mouse(tab.web, at: spot, kinds: [.leftMouseDown, .leftMouseUp], clicks: 1, mods: [])
+                    Agent.afterMouse(tab.web) {
+                        guard !ticket.cancelled else { return }
+                        go(found["note"] as? String)
+                    }
+                }
             }
 
         case "a.key":
             guard let tab = agentTab(request, in: browser) else { answer(noTab); return }
             guard let keys = request["keys"] as? String, !keys.isEmpty else { answer(["error": "a.key needs keys, like “Enter” or “cmd+a Backspace”"]); return }
-            ready(tab)
-            let chords = keys.split(separator: " ").map(String.init).filter { !$0.isEmpty }
-            let unknown = chords.filter { Agent.chord($0) == nil }
-            guard unknown.isEmpty else { answer(["error": "unknown keys: " + unknown.joined(separator: ", ")]); return }
-            // Copy, cut and paste go through your clipboard — what you last
-            // copied, a password included, is yours: only at "Your tabs too".
-            let clipboard = chords.compactMap(Agent.chord).filter { $0.mods.contains(.command) && Agent.clipboard($0.ignoring) }
-            guard clipboard.isEmpty || yours else {
-                answer(["error": "⌘C, ⌘X and ⌘V use your clipboard — only with “Let Claude use Search” set to “Your tabs too”; type the text with computer type instead"])
-                return
-            }
-            let times = max(1, min(100, request["repeat"] as? Int ?? 1))
-            let shouldSettle = request["settle"] as? Bool ?? true
-            page("a.active", [:], on: tab) { [weak self] focused in
-                guard let self else { return }
-                // Space, Enter or an arrow on a select opens its menu, which
-                // holds the app like a click on it does.
-                if case .success(let out) = focused, out["select"] as? Bool == true,
-                   chords.contains(where: { ["space", "enter", "return", "arrowup", "arrowdown", "up", "down"].contains($0.lowercased()) }) {
-                    answer(["error": "a select has the focus — choose with form_input (ref \(out["ref"] ?? "?"))"])
+            prepareReady(tab, ticket: ticket) { [weak self] in
+                guard let self, !ticket.cancelled else { return }
+                let chords = keys.split(separator: " ").map(String.init).filter { !$0.isEmpty }
+                let unknown = chords.filter { Agent.chord($0) == nil }
+                guard unknown.isEmpty else { answer(["error": "unknown keys: " + unknown.joined(separator: ", ")]); return }
+                let clipboard = chords.compactMap(Agent.chord).filter { $0.mods.contains(.command) && Agent.clipboard($0.ignoring) }
+                guard clipboard.isEmpty || yours else {
+                    answer(["error": "⌘C, ⌘X and ⌘V use your clipboard — only with “Let AI agents use Search” set to “Your tabs too”; type text with a.type instead"])
                     return
                 }
-                self.pressAll(Array(repeating: chords, count: times).flatMap { $0 }, on: tab.web) {
-                    self.settled(tab, ["ok": true], wait: shouldSettle, ticket: ticket, answer)
+                let times = max(1, min(100, request["repeat"] as? Int ?? 1))
+                let shouldSettle = request["settle"] as? Bool ?? true
+                let expanded = Array(repeating: chords, count: times).flatMap { $0 }
+                let runKeys: () -> Void = {
+                    guard !ticket.cancelled else { return }
+                    self.pressAll(expanded, on: tab.web, ticket: ticket) {
+                        guard !ticket.cancelled else { return }
+                        self.settled(tab, ["ok": true], wait: shouldSettle, ticket: ticket) { [weak self] settledOut in
+                            guard let self, !ticket.cancelled else { return }
+                            self.withObserve(request, tab: tab, browser: browser, ticket: ticket, settledOut, answer)
+                        }
+                    }
+                }
+                // Only check for focused <select> if one of the chords could actually open its AppKit popup menu.
+                let selectTriggers: Set<String> = ["space", "enter", "return", "arrowup", "arrowdown", "up", "down"]
+                guard chords.contains(where: { selectTriggers.contains($0.lowercased()) }) else {
+                    runKeys()
+                    return
+                }
+                self.page("a.active", [:], on: tab) { focused in
+                    guard !ticket.cancelled else { return }
+                    if case .success(let out) = focused, out["select"] as? Bool == true {
+                        answer(["error": "a select has the focus — choose with a.fill (ref \(out["ref"] ?? "?"))"])
+                        return
+                    }
+                    runKeys()
                 }
             }
 
         case "a.shot":
             guard let tab = agentTab(request, in: browser) else { answer(noTab); return }
-            ready(tab)
-            let quality = request["quality"] as? Double ?? 0.6
-            // Smaller for fewer tokens; the coordinates stay the page's own.
-            let scale = max(0.1, min(1, request["scale"] as? Double ?? 1))
-            // A part of the page by its corners — to look closer, drawn at
-            // twice the density, as a Retina screen shows it.
-            if let x = request["x"] as? Double, let y = request["y"] as? Double,
-               let w = request["w"] as? Double, let h = request["h"] as? Double {
-                picture(tab.web, of: CGRect(x: x, y: y, width: w, height: h), quality: quality, density: 2 * scale, ticket: ticket, answer)
-                return
+            prepareReady(tab, ticket: ticket) { [weak self] in
+                guard let self, !ticket.cancelled else { return }
+                let quality = Agent.double(request["quality"]) ?? 0.6
+                let scale = max(0.1, min(1, Agent.double(request["scale"]) ?? 1))
+                let format = (request["format"] as? String)?.lowercased() ?? "jpeg"
+                let maxDim = (request["maxDim"] as? Int) ?? (request["maxDim"] as? NSNumber)?.intValue
+                let path = request["path"] as? String
+                let annotate = request["annotate"] as? Bool == true
+
+                let captureRect: (CGRect?, Double) -> Void = { rect, density in
+                    guard !ticket.cancelled else { return }
+                    guard annotate else {
+                        self.picture(tab.web, of: rect, quality: quality, density: density, format: format, maxDim: maxDim, path: path, marks: [], ticket: ticket, answer)
+                        return
+                    }
+                    self.everywhere("a.read", ["viewportOnly": true, "coords": false, "includeRects": true], on: tab) { result in
+                        guard !ticket.cancelled else { return }
+                        let marks = (try? result.get()).map { Agent.parseMarks($0["rects"]) } ?? []
+                        self.picture(tab.web, of: rect, quality: quality, density: density, format: format, maxDim: maxDim, path: path, marks: marks, ticket: ticket, answer)
+                    }
+                }
+
+                if let rn = Agent.doubles(request["regionNorm"]), rn.count == 4 {
+                    let web = tab.web
+                    let zoom = Double(web.pageZoom * web.magnification)
+                    let vw = Double(web.bounds.width) / max(0.01, zoom)
+                    let vh = Double(web.bounds.height) / max(0.01, zoom)
+                    let x0 = max(0, min(1000, rn[0])) / 1000.0 * vw
+                    let y0 = max(0, min(1000, rn[1])) / 1000.0 * vh
+                    let x1 = max(0, min(1000, rn[2])) / 1000.0 * vw
+                    let y1 = max(0, min(1000, rn[3])) / 1000.0 * vh
+                    let rect = CGRect(x: min(x0, x1), y: min(y0, y1), width: abs(x1 - x0), height: abs(y1 - y0))
+                    captureRect(rect, 2 * scale)
+                    return
+                }
+                if let x = Agent.double(request["x"]), let y = Agent.double(request["y"]),
+                   let w = Agent.double(request["w"]), let h = Agent.double(request["h"]) {
+                    captureRect(CGRect(x: x, y: y, width: w, height: h), 2 * scale)
+                    return
+                }
+                let hasElement = request["ref"] != nil || request["selector"] != nil || request["match"] != nil || request["role"] != nil
+                guard hasElement else {
+                    captureRect(nil, scale)
+                    return
+                }
+                self.page("a.rect", request, on: tab) { result in
+                    guard !ticket.cancelled else { return }
+                    switch result {
+                    case .success(let out):
+                        guard let x = Agent.double(out["x"]), let y = Agent.double(out["y"]),
+                              let w = Agent.double(out["width"]), let h = Agent.double(out["height"])
+                        else { answer(["error": "no picture of that"]); return }
+                        captureRect(CGRect(x: x, y: y, width: w, height: h), scale)
+                    case .failure(let error): answer(["error": error.said])
+                    }
+                }
             }
-            guard request["ref"] != nil || request["selector"] != nil else {
-                picture(tab.web, of: nil, quality: quality, density: scale, ticket: ticket, answer)
-                return
-            }
-            page("a.rect", request, on: tab) { [weak self] result in
-                guard !ticket.cancelled else { return }
-                switch result {
-                case .success(let out):
-                    guard let x = out["x"] as? Double, let y = out["y"] as? Double, let w = out["width"] as? Double, let h = out["height"] as? Double
-                    else { answer(["error": "no picture of that"]); return }
-                    self?.picture(tab.web, of: CGRect(x: x, y: y, width: w, height: h), quality: quality, density: scale, ticket: ticket, answer)
-                case .failure(let error): answer(["error": error.said])
+
+        case "a.capture":
+            guard let tab = agentTab(request, in: browser) else { answer(noTab); return }
+            prepareReady(tab, ticket: ticket) { [weak self] in
+                guard let self, !ticket.cancelled else { return }
+                let annotate = request["annotate"] as? Bool ?? true
+                let scale = max(0.1, min(1, Agent.double(request["scale"]) ?? 0.5))
+                let quality = Agent.double(request["quality"]) ?? 0.7
+                let maxDim = (request["maxDim"] as? Int) ?? (request["maxDim"] as? NSNumber)?.intValue ?? 1280
+                let viewportOnly = request["viewportOnly"] as? Bool ?? true
+                let coords = request["coords"] as? Bool ?? false
+                let format = (request["format"] as? String)?.lowercased() ?? "jpeg"
+                let path = request["path"] as? String
+
+                var readReq: [String: Any] = [
+                    "viewportOnly": viewportOnly,
+                    "coords": coords,
+                    "includeRects": annotate,
+                ]
+                for key in ["filter", "selector", "max", "diff"] {
+                    if let v = request[key] { readReq[key] = v }
+                }
+                self.readPage(readReq, on: tab, ticket: ticket) { [weak self] readOut in
+                    guard let self, !ticket.cancelled else { return }
+                    if readOut["error"] != nil { answer(readOut); return }
+                    var merged = readOut
+                    let rawRects = merged.removeValue(forKey: "rects")
+                    let marks = annotate ? Agent.parseMarks(rawRects) : []
+                    self.picture(tab.web, of: nil, quality: quality, density: scale, format: format, maxDim: maxDim, path: path, marks: marks, ticket: ticket) { shotOut in
+                        guard !ticket.cancelled else { return }
+                        if shotOut["error"] != nil { answer(shotOut); return }
+                        for (k, v) in shotOut { merged[k] = v }
+                        answer(merged)
+                    }
                 }
             }
 
         case "a.js":
             guard let tab = agentTab(request, in: browser) else { answer(noTab); return }
             guard let code = request["code"] as? String else { answer(["error": "a.js needs code"]); return }
-            ready(tab)
-            // In the page's world only: Search's own has its handlers in it.
-            // Its value as a console gives it, as Claude in Chrome's does: an
-            // expression's, or the last statement's when it is one, awaited
-            // either way; or a body's return. Each way is tried in turn, and
-            // one that isn't valid JavaScript never runs — WebKit refuses it
-            // before a line of it does — so the code runs once, in the first
-            // way it is. What it throws is caught and told. Run twice, a click
-            // or a request in code that then threw would have happened twice.
-            let caught = "} catch (e) { return { \(Agent.threw): String(e && e.stack ? e.name + ': ' + e.message : e) }; }"
-            var ways = ["try { return await (\n" + code + "\n);\n" + caught]
-            for (head, last) in Agent.lastStatements(of: code) {
-                ways.append("try {\n" + head + "\nreturn await (\n" + last + "\n);\n" + caught)
-            }
-            ways.append(code)
-            func attempt(_ index: Int) {
-                tab.web.callAsyncJavaScript(ways[index], arguments: [:], in: nil, in: .page) { [weak self] result in
-                    MainActor.assumeIsolated {
-                        switch result {
-                        case .success(let value):
-                            if let thrown = (value as? [String: Any])?[Agent.threw] { answer(["error": thrown]); return }
-                            answer(self?.decorated(["value": Bench.plain(value)], tab) ?? [:])
-                        case .failure(let error):
-                            // The last way is the body as written: what it
-                            // says is what the code did or couldn't.
-                            guard index + 1 < ways.count else { answer(["error": Agent.said(error)]); return }
-                            // A value WebKit can't hand back came from code
-                            // that ran: tried another way, it would run twice.
-                            if (error as? WKError)?.code == .javaScriptResultTypeIsUnsupported {
-                                answer(["error": "the code ran, but its value can't be returned (a DOM node, a function, a window…) — return something plain, e.g. el.outerHTML or el.textContent"])
-                                return
+            prepareReady(tab, ticket: ticket) { [weak self] in
+                guard let self, !ticket.cancelled else { return }
+                let caught = "} catch (e) { return { \(Agent.threw): String(e && e.stack ? e.name + ': ' + e.message : e) }; }"
+                var ways: [String] = []
+                if request["raw"] as? Bool == true {
+                    ways = ["try {\n" + code + "\n" + caught, code]
+                } else {
+                    let exprWay = "try { return await (\n" + code + "\n);\n" + caught
+                    let bodyWay = "try {\n" + code + "\n" + caught
+                    let stmtWays = Agent.lastStatements(of: code).map { head, last in
+                        "try {\n" + head + "\nreturn await (\n" + last + "\n);\n" + caught
+                    }
+                    let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let firstWord = String(trimmed.prefix { $0.isLetter })
+                    let statementStarts: Set<String> = ["const", "let", "var", "if", "for", "while", "do", "switch", "try", "return", "throw", "function", "class"]
+                    let hasExplicitReturn = code.range(of: #"\breturn\b"#, options: .regularExpression) != nil
+                    if hasExplicitReturn && stmtWays.isEmpty {
+                        ways.append(bodyWay)
+                        ways.append(exprWay)
+                        ways.append(code)
+                    } else if statementStarts.contains(firstWord) {
+                        ways.append(contentsOf: stmtWays)
+                        ways.append(bodyWay)
+                        ways.append(exprWay)
+                        ways.append(code)
+                    } else {
+                        ways.append(exprWay)
+                        ways.append(contentsOf: stmtWays)
+                        ways.append(bodyWay)
+                        ways.append(code)
+                    }
+                }
+                @MainActor func attempt(_ index: Int) {
+                    guard !ticket.cancelled else { return }
+                    tab.web.callAsyncJavaScript(ways[index], arguments: [:], in: nil, in: .page) { [weak self] result in
+                        MainActor.assumeIsolated {
+                            guard !ticket.cancelled else { return }
+                            switch result {
+                            case .success(let value):
+                                if let thrown = (value as? [String: Any])?[Agent.threw] { answer(["error": thrown]); return }
+                                answer(self?.decorated(["value": Bench.plain(value)], tab) ?? [:])
+                            case .failure(let error):
+                                guard index + 1 < ways.count else { answer(["error": Agent.said(error)]); return }
+                                if (error as? WKError)?.code == .javaScriptResultTypeIsUnsupported {
+                                    answer(["error": "the code ran, but its value can't be returned (a DOM node, a function, a window…) — return something plain, e.g. el.outerHTML or el.textContent"])
+                                    return
+                                }
+                                // Only retry alternate wrapper when WebKit rejected the syntax before execution.
+                                let msg = Agent.said(error)
+                                let isSyntax = msg.contains("SyntaxError") || msg.contains("Unexpected") || msg.contains("Invalid")
+                                guard isSyntax else { answer(["error": msg]); return }
+                                attempt(index + 1)
                             }
-                            attempt(index + 1)
                         }
                     }
                 }
+                attempt(0)
             }
-            attempt(0)
 
         case "a.gif":
-            // A recording, as Claude in Chrome's gif_creator makes one: the
-            // frames the MCP server kept, each with what was done drawn on it,
-            // written into the Downloads folder.
             guard let rawFrames = request["frames"] as? [[String: Any]], !rawFrames.isEmpty else { answer(["error": "a.gif needs frames"]); return }
             let rawOptions = request["options"] as? [String: Any] ?? [:]
             let parsedFrames: [Agent.GIFFrame] = rawFrames.compactMap { frame in
                 guard let jpeg = frame["jpeg"] as? String else { return nil }
                 return Agent.GIFFrame(
                     jpegBase64: jpeg,
-                    pageWidth: (frame["pageWidth"] as? Double) ?? (frame["pageWidth"] as? NSNumber)?.doubleValue,
-                    click: (frame["click"] as? [Double]) ?? (frame["click"] as? [NSNumber])?.map(\.doubleValue),
-                    drag: (frame["drag"] as? [Double]) ?? (frame["drag"] as? [NSNumber])?.map(\.doubleValue),
+                    pageWidth: Agent.double(frame["pageWidth"]),
+                    click: Agent.doubles(frame["click"]),
+                    drag: Agent.doubles(frame["drag"]),
                     label: frame["label"] as? String
                 )
             }
@@ -850,7 +1163,6 @@ extension Bench {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if name.isEmpty || name.hasPrefix(".") { name = "recording-\(Int(Date().timeIntervalSince1970)).gif" }
             if !name.lowercased().hasSuffix(".gif") { name += ".gif" }
-            // Never over a file already there: "recording 2.gif" beside it.
             let folder = browser.prefs.downloads
             var file = folder.appendingPathComponent(name)
             let stem = (name as NSString).deletingPathExtension
@@ -884,18 +1196,19 @@ extension Bench {
 
         case "a.console":
             guard let tab = agentTab(request, in: browser) else { answer(noTab); return }
-            ready(tab)
-            run(Agent.console, ["clear": request["clear"] as? Bool ?? false], on: tab, in: .page, reply)
+            prepareReady(tab, ticket: ticket) { [weak self] in
+                guard let self, !ticket.cancelled else { return }
+                self.run(Agent.console, ["clear": request["clear"] as? Bool ?? false], on: tab, in: .page, reply)
+            }
 
         case "a.network":
             guard let tab = agentTab(request, in: browser) else { answer(noTab); return }
-            ready(tab)
-            run(Agent.network, ["clear": request["clear"] as? Bool ?? false], on: tab, in: .page, reply)
+            prepareReady(tab, ticket: ticket) { [weak self] in
+                guard let self, !ticket.cancelled else { return }
+                self.run(Agent.network, ["clear": request["clear"] as? Bool ?? false], on: tab, in: .page, reply)
+            }
 
         case "a.dialog":
-            // How the next confirm, prompt or login in this tab of Claude's is
-            // answered. Until told, a confirm is OK, a prompt takes what it
-            // offers, a login is cancelled.
             guard let tab = agentTab(request, in: browser) else { answer(noTab); return }
             guard tab.bench else { answer(["error": "a dialog in your tab is yours to answer, on your screen"]); return }
             Agent.next[tab.id] = Agent.Answer(accept: request["accept"] as? Bool ?? true, text: request["text"] as? String)
@@ -909,45 +1222,242 @@ extension Bench {
             guard let steps = request["steps"] as? [[String: Any]], !steps.isEmpty else { answer(["error": "a.batch needs steps"]); return }
             var results: [[String: Any]] = []
             var defaultId: String? = (request["id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-            func next(_ index: Int) {
-                // Answered for already — out of time, or the script is gone:
-                // no step more.
-                guard !ticket.cancelled else { return }
-                guard index < steps.count else { answer(["results": results]); return }
-                var step = steps[index]
-                if step["id"] == nil, let id = defaultId { step["id"] = id }
-                let name = step["do"] as? String ?? ""
-                guard name.hasPrefix("a."), name != "a.batch" else {
-                    results.append(["error": "not a step: \(name)"])
-                    answer(["results": results, "stopped": index])
-                    return
+            var closedExplicitly = false
+            var openedBenchIds: [String] = []
+            let batchSettle = request["settle"] as? Bool
+            let stepSeconds = max(1, min(120, Agent.double(request["stepSeconds"]) ?? 30))
+            let stopOnError: Bool = {
+                if let s = request["stopOnError"] as? Bool { return s }
+                return request["keepGoing"] as? Bool != true
+            }()
+            let autoClose = request["autoClose"] as? Bool == true
+            let observeMode = (request["observe"] as? String)?.lowercased() ?? "none"
+            let actionVerbs: Set<String> = ["a.click", "a.fill", "a.type", "a.hover", "a.focus", "a.scroll", "a.upload"]
+            let settleVerbs: Set<String> = ["a.click", "a.drag", "a.type", "a.key"]
+
+            func closeOpenedBenchTabs() {
+                guard autoClose else { return }
+                for id in openedBenchIds {
+                    let lowered = id.lowercased()
+                    if let t = browser.tabs.first(where: { $0.bench && $0.id.uuidString.lowercased().hasPrefix(lowered) }) {
+                        browser.close(t)
+                        forget(t)
+                    }
                 }
-                agent(name, step, browser: browser, ticket: ticket) { out in
-                    results.append(out)
-                    if out["error"] == nil {
-                        if name == "a.open", let openedId = out["id"] as? String, !openedId.isEmpty {
-                            defaultId = openedId
-                        } else if name == "a.close", let closed = (out["closed"] as? String)?.lowercased(),
-                                  let current = defaultId?.lowercased(),
-                                  closed.hasPrefix(current) || current.hasPrefix(closed) {
-                            defaultId = nil
-                        }
+                openedBenchIds.removeAll()
+            }
+
+            func finishBatch(ok: Bool, stopped: Int?, error: String?) {
+                guard !ticket.cancelled else { closeOpenedBenchTabs(); return }
+                var replyOut: [String: Any] = ["ok": ok, "results": results]
+                if let defaultId { replyOut["tab"] = defaultId }
+                if let stopped { replyOut["stopped"] = stopped }
+                if let error { replyOut["error"] = error }
+
+                let shouldObserve = ok && !closedExplicitly && !observeMode.isEmpty && observeMode != "none"
+                if shouldObserve, let tab = agentTab(["id": defaultId ?? ""], in: browser) {
+                    withObserve(request, tab: tab, browser: browser, ticket: ticket, replyOut) { finalOut in
+                        closeOpenedBenchTabs()
+                        answer(finalOut)
                     }
-                    if out["error"] != nil, request["keepGoing"] as? Bool != true {
-                        answer(["results": results, "stopped": index])
-                        return
-                    }
-                    next(index + 1)
+                } else {
+                    closeOpenedBenchTabs()
+                    answer(replyOut)
                 }
             }
-            next(0)
+
+            func next(_ index: Int, anyFailed: Bool, firstError: String?) {
+                guard !ticket.cancelled else { closeOpenedBenchTabs(); return }
+                guard index < steps.count else {
+                    finishBatch(ok: !anyFailed, stopped: nil, error: firstError)
+                    return
+                }
+                var step = steps[index]
+                if step["id"] == nil, let id = defaultId { step["id"] = id }
+                let name = Bench.batchStepVerb(step)
+                let optional = step["optional"] as? Bool == true
+                guard name.hasPrefix("a."), name != "a.batch" else {
+                    let err = "not a step: \(name)"
+                    if optional {
+                        results.append(["ok": false, "skipped": true, "error": err])
+                        next(index + 1, anyFailed: anyFailed, firstError: firstError)
+                        return
+                    }
+                    results.append(["error": err])
+                    finishBatch(ok: false, stopped: index, error: err)
+                    return
+                }
+                // Actionability auto-wait defaults inside a.batch: 1000 ms for selector/match unless optional: true (0 ms).
+                if step["waitMs"] == nil, actionVerbs.contains(name) {
+                    let usesLocator = step["selector"] != nil || step["match"] != nil || step["role"] != nil
+                    if usesLocator { step["waitMs"] = optional ? 0 : 1000 }
+                }
+                // Smart settle default inside a.batch: false for intermediate steps, true for the final action step
+                // (including the last action immediately before trailing `a.close` step(s)).
+                if step["settle"] == nil, settleVerbs.contains(name) {
+                    if let batchSettle {
+                        step["settle"] = batchSettle
+                    } else {
+                        let onlyCloseFollows = (index + 1..<steps.count).allSatisfy { Bench.batchStepVerb(steps[$0]) == "a.close" }
+                        step["settle"] = (index == steps.count - 1) || onlyCloseFollows
+                    }
+                }
+
+                // Per-step child ticket with bounded stepSeconds timeout so one hung step cannot stall 170s.
+                let stepTicket = Ticket()
+                ticket.onCancel { stepTicket.cancel() }
+                var stepDone = false
+                let perStepLimit = max(stepSeconds, (Bench.agentPatience(name, step) ?? stepSeconds))
+                let effectiveTimeout = (name == "a.wait" || name == "a.navigate" || name == "a.open" || name == "a.sleep")
+                    ? min(perStepLimit, max(stepSeconds, (Agent.double(step["seconds"]) ?? 20) + 5))
+                    : stepSeconds
+                let stepTimer = DispatchWorkItem {
+                    guard !stepDone, !ticket.cancelled else { return }
+                    stepDone = true
+                    stepTicket.cancel()
+                    let err = "step \(index) (\(name)) timed out after \(Int(effectiveTimeout)) s"
+                    if optional {
+                        results.append(["ok": false, "skipped": true, "error": err])
+                        next(index + 1, anyFailed: anyFailed, firstError: firstError)
+                        return
+                    }
+                    results.append(["error": err, "timeout": true])
+                    if stopOnError {
+                        finishBatch(ok: false, stopped: index, error: err)
+                    } else {
+                        next(index + 1, anyFailed: true, firstError: firstError ?? err)
+                    }
+                }
+                stepTicket.onCancel { stepTimer.cancel() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + effectiveTimeout, execute: stepTimer)
+
+                agent(name, step, browser: browser, ticket: stepTicket) { out in
+                    guard !stepDone else { return }
+                    stepDone = true
+                    stepTicket.cancel()
+                    guard !ticket.cancelled else { closeOpenedBenchTabs(); return }
+
+                    if let err = out["error"] as? String {
+                        if optional {
+                            results.append(["ok": false, "skipped": true, "error": err])
+                            next(index + 1, anyFailed: anyFailed, firstError: firstError)
+                            return
+                        }
+                        results.append(out)
+                        if stopOnError {
+                            finishBatch(ok: false, stopped: index, error: err)
+                            return
+                        }
+                        next(index + 1, anyFailed: true, firstError: firstError ?? err)
+                        return
+                    }
+
+                    results.append(out)
+                    if name == "a.open", let openedId = out["id"] as? String, !openedId.isEmpty {
+                        defaultId = openedId
+                        closedExplicitly = false
+                        openedBenchIds.append(openedId)
+                    } else if name == "a.close", let closed = (out["closed"] as? String)?.lowercased() {
+                        if let current = defaultId?.lowercased() {
+                            if closed.hasPrefix(current) || current.hasPrefix(closed) {
+                                defaultId = nil
+                                closedExplicitly = true
+                            }
+                        } else {
+                            closedExplicitly = true
+                        }
+                    } else if let popups = out["opened"] as? [String], let firstPopup = popups.first, !firstPopup.isEmpty {
+                        if step["followPopup"] as? Bool == true {
+                            defaultId = firstPopup
+                            closedExplicitly = false
+                        }
+                        openedBenchIds.append(contentsOf: popups)
+                    }
+                    next(index + 1, anyFailed: anyFailed, firstError: firstError)
+                }
+            }
+            next(0, anyFailed: false, firstError: nil)
 
         default:
             answer(["error": "unknown command “\(verb)”", "commands": [
-                "a.tabs", "a.open", "a.show", "a.close", "a.resize", "a.navigate", "a.wait", "a.read", "a.find", "a.text", "a.click",
-                "a.hover", "a.drag", "a.type", "a.key", "a.fill", "a.upload", "a.scroll", "a.focus", "a.shot", "a.js", "a.console",
-                "a.network", "a.dialog", "a.dialogs", "a.batch",
+                "a.tabs", "a.open", "a.show", "a.close", "a.resize", "a.navigate", "a.wait", "a.sleep", "a.read", "a.find",
+                "a.text", "a.click", "a.hover", "a.drag", "a.type", "a.key", "a.fill", "a.upload", "a.scroll", "a.focus",
+                "a.shot", "a.capture", "a.js", "a.gif", "a.console", "a.network", "a.dialog", "a.dialogs", "a.batch",
             ]])
+        }
+    }
+
+    /// Fuses a post-action observation (`diff`, `viewport`, `all`, `text`,
+    /// `reader`, `audit`, `shot`, `capture`) into `out["observation"]` so an
+    /// LLM does not spend a second thinking turn just to inspect the result.
+    private func withObserve(
+        _ request: [String: Any],
+        tab: Tab,
+        browser: Browser,
+        ticket: Ticket,
+        _ out: [String: Any],
+        _ answer: @escaping ([String: Any]) -> Void
+    ) {
+        guard out["error"] == nil, !ticket.cancelled else { answer(out); return }
+        let mode = (request["observe"] as? String)?.trimmingCharacters(in: .whitespaces).lowercased() ?? "none"
+        guard !mode.isEmpty, mode != "none" else { answer(out); return }
+        let attach: ([String: Any]) -> Void = { obs in
+            guard !ticket.cancelled else { return }
+            var merged = out
+            merged["observation"] = obs
+            answer(merged)
+        }
+        let id = Bench.short(tab)
+        switch mode {
+        case "diff":
+            readPage(["id": id, "compact": true, "diff": true], on: tab, ticket: ticket, attach)
+        case "viewport":
+            readPage(["id": id, "viewportOnly": true, "coords": false], on: tab, ticket: ticket, attach)
+        case "all":
+            readPage(["id": id, "filter": "all"], on: tab, ticket: ticket, attach)
+        case "text":
+            agent("a.text", ["id": id, "mode": "text"], browser: browser, ticket: ticket, attach)
+        case "reader":
+            agent("a.text", ["id": id, "mode": "reader"], browser: browser, ticket: ticket, attach)
+        case "shot":
+            var req: [String: Any] = ["id": id, "scale": 0.5, "quality": 0.7, "maxDim": 1280]
+            if let path = request["observePath"] as? String { req["path"] = path }
+            if let fmt = request["format"] as? String { req["format"] = fmt }
+            agent("a.shot", req, browser: browser, ticket: ticket, attach)
+        case "capture":
+            var req: [String: Any] = ["id": id, "annotate": true, "scale": 0.5, "quality": 0.7, "maxDim": 1280, "viewportOnly": true, "coords": false]
+            if let path = request["observePath"] as? String { req["path"] = path }
+            if let fmt = request["format"] as? String { req["format"] = fmt }
+            agent("a.capture", req, browser: browser, ticket: ticket, attach)
+        case "audit":
+            runAudit(on: tab, ticket: ticket, attach)
+        default:
+            answer(out)
+        }
+    }
+
+    /// Combines compact `a.read`, console messages, and network requests in parallel.
+    private func runAudit(on tab: Tab, ticket: Ticket, _ then: @escaping ([String: Any]) -> Void) {
+        var readOut: [String: Any]?
+        var consoleOut: [String: Any]?
+        var networkOut: [String: Any]?
+        var done = false
+        func finish() {
+            guard !done, !ticket.cancelled, let r = readOut, let c = consoleOut, let n = networkOut else { return }
+            done = true
+            var out = r
+            if let msgs = c["messages"] { out["console"] = msgs }
+            if let reqs = n["requests"] { out["network"] = reqs }
+            then(out)
+        }
+        readPage(["compact": true], on: tab, ticket: ticket) { readOut = $0; finish() }
+        run(Agent.console, ["clear": false], on: tab, in: .page) {
+            consoleOut = (try? $0.get()) ?? [:]
+            finish()
+        }
+        run(Agent.network, ["clear": false], on: tab, in: .page) {
+            networkOut = (try? $0.get()) ?? [:]
+            finish()
         }
     }
 
@@ -964,35 +1474,80 @@ extension Bench {
         return out
     }
 
-    /// After a click or a key: a beat for what it set off, and if that was a
-    /// page loading, until it has — so the next read is of the new page.
-    /// Pass `wait: false` (`settle: false`) to skip the 120 ms delay.
+    /// After a click or a key: a fast event-driven micro-settle (~25 ms, or
+    /// immediate transition to `wait(for:)` the moment `tab.$loading` flips
+    /// true) instead of an unconditional 120 ms sleep. Pass `wait: false`
+    /// (`settle: false`) to return immediately after mouse flush.
     private func settled(_ tab: Tab, _ out: [String: Any], wait shouldSettle: Bool = true, flushMouse: Bool = false, ticket: Ticket? = nil, _ answer: @escaping ([String: Any]) -> Void) {
+        let complete = { [weak self] (finalOut: [String: Any]) in
+            guard let self, ticket?.cancelled != true else { return }
+            answer(self.decorated(finalOut, tab))
+        }
         guard shouldSettle else {
             if flushMouse, let web = tab.built {
-                Agent.afterMouse(web) { [weak self] in
-                    guard let self, ticket?.cancelled != true else { return }
-                    answer(self.decorated(out, tab))
-                }
+                Agent.afterMouse(web) { complete(out) }
             } else {
-                guard ticket?.cancelled != true else { return }
-                answer(decorated(out, tab))
+                complete(out)
             }
             return
         }
         let before = tab.address
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+        let startWatch = { [weak self] in
             guard let self, ticket?.cancelled != true else { return }
-            var out = out
-            guard tab.loading else {
-                if tab.address != before { out["url"] = tab.address?.absoluteString ?? "" }
-                answer(decorated(out, tab))
+            if tab.loading || (tab.built?.isLoading ?? false) {
+                self.wait(for: tab, until: Date().addingTimeInterval(15), ticket: ticket) { page in
+                    var navOut = out
+                    navOut["navigated"] = ["url": page["url"] ?? "", "title": page["title"] ?? "", "timeout": page["timeout"] ?? false]
+                    complete(navOut)
+                }
                 return
             }
-            wait(for: tab, until: Date().addingTimeInterval(15), ticket: ticket) { page in
-                out["navigated"] = ["url": page["url"] ?? "", "title": page["title"] ?? "", "timeout": page["timeout"] ?? false]
-                answer(self.decorated(out, tab))
+            var finished = false
+            var loadingWatch: AnyCancellable?
+            let timer = DispatchWorkItem { [weak self] in
+                guard !finished, let self, ticket?.cancelled != true else { return }
+                finished = true
+                loadingWatch?.cancel()
+                loadingWatch = nil
+                if tab.loading || (tab.built?.isLoading ?? false) {
+                    self.wait(for: tab, until: Date().addingTimeInterval(15), ticket: ticket) { page in
+                        var navOut = out
+                        navOut["navigated"] = ["url": page["url"] ?? "", "title": page["title"] ?? "", "timeout": page["timeout"] ?? false]
+                        complete(navOut)
+                    }
+                    return
+                }
+                var finalOut = out
+                if tab.address != before { finalOut["url"] = tab.address?.absoluteString ?? "" }
+                complete(finalOut)
             }
+            loadingWatch = tab.$loading.dropFirst().sink { [weak self] isLoading in
+                guard isLoading, !finished, let self, ticket?.cancelled != true else { return }
+                finished = true
+                timer.cancel()
+                loadingWatch?.cancel()
+                loadingWatch = nil
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, ticket?.cancelled != true else { return }
+                    self.wait(for: tab, until: Date().addingTimeInterval(15), ticket: ticket) { page in
+                        var navOut = out
+                        navOut["navigated"] = ["url": page["url"] ?? "", "title": page["title"] ?? "", "timeout": page["timeout"] ?? false]
+                        complete(navOut)
+                    }
+                }
+            }
+            ticket?.onCancel {
+                finished = true
+                timer.cancel()
+                loadingWatch?.cancel()
+                loadingWatch = nil
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.025, execute: timer)
+        }
+        if flushMouse, let web = tab.built {
+            Agent.afterMouse(web) { startWatch() }
+        } else {
+            startWatch()
         }
     }
 
@@ -1013,41 +1568,48 @@ extension Bench {
                 MainActor.assumeIsolated {
                     guard ticket?.cancelled != true else { return }
                     if case .success(let fresh) = result, fresh as? Bool == true { then(); return }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { look() }
+                    let retry = DispatchWorkItem { look() }
+                    ticket?.onCancel { retry.cancel() }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.02, execute: retry)
                 }
             }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { look() }
+        let first = DispatchWorkItem { look() }
+        ticket?.onCancel { first.cancel() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02, execute: first)
     }
 
-    private func forget(_ tab: Tab) {
+    func forget(_ tab: Tab) {
         Agent.resting.removeValue(forKey: tab.id)?.cancel()
         Agent.engaged[tab.id] = nil
         Agent.clearWarm(tab.id)
+        Agent.clearDiffCache(tab.id)
         Agent.aliases[tab.id] = nil
         Agent.sizes[tab.id] = nil
         Agent.next[tab.id] = nil
         Agent.asked[tab.id] = nil
+        Agent.popups.removeAll { $0.from == tab.id || $0.to == tab.id }
         rooms.removeValue(forKey: tab.id)?.close()
     }
 
     // MARK: - pointing
 
-    /// Where to act, in the view's own points: a ref or selector's middle,
-    /// scrolled into view first, or x and y on the page as a screenshot
-    /// shows it — with what is there, as the page's side found it.
+    /// Where to act, in the view's own points: a ref, selector, or semantic
+    /// match's middle (scrolled into view first), or CSS x/y or 0–1000 norm
+    /// coordinates — with what is there, as the page's side found it.
     private func point(on tab: Tab, _ request: [String: Any], _ then: @escaping (NSPoint?, [String: Any]) -> Void) {
         let web = tab.web
         let scale = web.pageZoom * web.magnification
-        let at = request["ref"] == nil && request["selector"] == nil
-        guard !at || (request["x"] != nil && request["y"] != nil) else {
-            then(nil, ["error": "needs a ref, or x and y"])
+        let hasElement = request["ref"] != nil || request["selector"] != nil || request["match"] != nil || request["role"] != nil
+        let hasCoord = (request["x"] != nil && request["y"] != nil) || request["norm"] != nil
+        guard hasElement || hasCoord else {
+            then(nil, ["error": "needs a ref, selector, match, norm, or x and y"])
             return
         }
-        page(at ? "a.at" : "a.point", request, on: tab) { result in
+        page(hasElement ? "a.point" : "a.at", request, on: tab) { result in
             switch result {
             case .success(var out):
-                guard let x = out["x"] as? Double, let y = out["y"] as? Double else { then(nil, ["error": "no place"]); return }
+                guard let x = Agent.double(out["x"]), let y = Agent.double(out["y"]) else { then(nil, ["error": "no place"]); return }
                 out["at"] = [Int(x.rounded()), Int(y.rounded())]
                 let local = NSPoint(x: x * scale, y: y * scale)
                 then(web.isFlipped ? local : NSPoint(x: local.x, y: web.bounds.height - local.y), out)
@@ -1072,9 +1634,6 @@ extension Bench {
                 web.mouseDown(with: event)
             case .leftMouseUp: web.mouseUp(with: event)
             case .leftMouseDragged: web.mouseDragged(with: event)
-            // A move goes where the pointer's own do: WebKit's tracking
-            // observer. Handed to the view, it is passed on and lost, and
-            // the page never hears the pointer arrive.
             default: (Agent.tracker(of: web) ?? web).perform(#selector(NSResponder.mouseMoved(with:)), with: event)
             }
         }
@@ -1085,18 +1644,18 @@ extension Bench {
     /// Text into the focused field, as Chrome's Input.insertText puts it:
     /// one edit, beforeinput and input fired, any character — ş and emoji
     /// included — and in order with whatever comes after it. With `keys`,
-    /// a key press per character instead, for a page that listens to keys.
-    private func typeText(_ text: String, into web: WKWebView, keys: Bool, _ done: @escaping () -> Void) {
+    /// batches consecutive real NSEvent key presses without per-character JS
+    /// round-trips, followed by a single trailing sync.
+    private func typeText(_ text: String, into web: WKWebView, keys: Bool, ticket: Ticket? = nil, _ done: @escaping () -> Void) {
         web.window?.makeFirstResponder(web)
         guard keys else {
-            // Lines as Enter, so a form or a chat sees them as a hand's.
             let lines = text.components(separatedBy: "\n")
             var steps: [Step] = []
             for (n, line) in lines.enumerated() {
                 if n > 0 { steps.append { next in self.send(Agent.chord("Enter")!, to: web, next) } }
                 if !line.isEmpty { steps.append { next in web.insertText(line); next() } }
             }
-            settle(steps, on: web, done)
+            settle(steps, on: web, ticket: ticket, done)
             return
         }
         let chords: [Agent.Chord] = text.map { character in
@@ -1105,39 +1664,82 @@ extension Bench {
             let chars = String(character)
             return Agent.Chord(name: chars, code: Agent.code(for: character), chars: chars, ignoring: chars.lowercased(), mods: character.isUppercase ? [.shift] : [])
         }
-        settle(chords.map { chord in { next in self.send(chord, to: web, next) } }, on: web, done)
+        sendBatched(chords, on: web, ticket: ticket, done)
     }
 
     /// Chords — "Enter", "cmd+a", "shift+Tab" — pressed one after another.
-    private func pressAll(_ chords: [String], on web: WKWebView, _ done: @escaping () -> Void) {
+    private func pressAll(_ chords: [String], on web: WKWebView, ticket: Ticket? = nil, _ done: @escaping () -> Void) {
         web.window?.makeFirstResponder(web)
-        settle(chords.compactMap(Agent.chord).map { chord in { next in self.send(chord, to: web, next) } }, on: web, done)
+        sendBatched(chords.compactMap(Agent.chord), on: web, ticket: ticket, done)
+    }
+
+    /// Posts runs of consecutive non-command key events directly (WebKit queues
+    /// them in order internally) and only synchronizes via `evaluateJavaScript("0")`
+    /// at command-chord boundaries or at the end of the burst.
+    private func sendBatched(_ chords: [Agent.Chord], on web: WKWebView, ticket: Ticket? = nil, _ done: @escaping () -> Void) {
+        var steps: [Step] = []
+        var burst: [Agent.Chord] = []
+        func flushBurst() {
+            guard !burst.isEmpty else { return }
+            let run = burst
+            burst.removeAll()
+            steps.append { next in
+                for chord in run {
+                    guard ticket?.cancelled != true else { return }
+                    self.postNativeKey(chord, to: web)
+                }
+                next()
+            }
+        }
+        for chord in chords {
+            if chord.mods.contains(.command) {
+                flushBurst()
+                steps.append { next in self.send(chord, to: web, next) }
+            } else {
+                burst.append(chord)
+            }
+        }
+        flushBurst()
+        settle(steps, on: web, ticket: ticket, done)
     }
 
     typealias Step = (@escaping () -> Void) -> Void
 
-    /// Steps that each hand the page something, run one at a time: the next
-    /// only once the page has done with the last. WebKit queues key events
-    /// and sends each after the one before is handled, while an edit command
-    /// or a script goes at once — ⌘A after typing selected the half typed so
-    /// far. A script's round trip behind each step keeps them in order.
-    private func settle(_ steps: [Step], on web: WKWebView, _ done: @escaping () -> Void) {
-        guard let first = steps.first else { done(); return }
-        first {
+    /// Steps run sequentially by index (O(N), no slice copies) and aborted
+    /// immediately if `ticket` is cancelled.
+    private func settle(_ steps: [Step], from index: Int = 0, on web: WKWebView, ticket: Ticket? = nil, _ done: @escaping () -> Void) {
+        guard ticket?.cancelled != true else { return }
+        guard index < steps.count else { done(); return }
+        let step = steps[index]
+        step {
+            guard ticket?.cancelled != true else { return }
             web.evaluateJavaScript("0") { [weak self] _, _ in
-                MainActor.assumeIsolated { self?.settle(Array(steps.dropFirst()), on: web, done) }
+                MainActor.assumeIsolated {
+                    guard ticket?.cancelled != true else { return }
+                    self?.settle(steps, from: index + 1, on: web, ticket: ticket, done)
+                }
             }
         }
     }
 
+    private func postNativeKey(_ chord: Agent.Chord, to web: WKWebView) {
+        let number = web.window?.windowNumber ?? 0
+        Agent.guardKeys()
+        for type in [NSEvent.EventType.keyDown, .keyUp] {
+            guard let event = NSEvent.keyEvent(
+                with: type, location: .zero, modifierFlags: chord.mods,
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: number, context: nil,
+                characters: chord.chars, charactersIgnoringModifiers: chord.ignoring,
+                isARepeat: false, keyCode: chord.code
+            ) else { continue }
+            Agent.sent.append(event)
+            if Agent.sent.count > 64 { Agent.sent.removeFirst(Agent.sent.count - 64) }
+            if type == .keyDown { web.keyDown(with: event) } else { web.keyUp(with: event) }
+        }
+    }
+
     /// One chord, pressed on the page.
-    ///
-    /// Never a key with ⌘ as a real key event: WebKit takes those as the
-    /// app's key equivalents, and whatever the page doesn't use runs the
-    /// app's menu — ⌘W sent to a tab of Claude's closed the tab you were
-    /// looking at. The page is told the key as its own event instead, and
-    /// the edit menu's ones — ⌘A, ⌘C, ⌘V, ⌘X, ⌘Z — are done as the
-    /// commands, on this view only, unless the page took the key itself.
     private func send(_ chord: Agent.Chord, to web: WKWebView, _ done: @escaping () -> Void) {
         if chord.mods.contains(.command) {
             let dom = Agent.dom(chord)
@@ -1153,38 +1755,34 @@ extension Bench {
             }
             return
         }
-        let number = web.window?.windowNumber ?? 0
-        Agent.guardKeys()
-        for type in [NSEvent.EventType.keyDown, .keyUp] {
-            guard let event = NSEvent.keyEvent(
-                with: type, location: .zero, modifierFlags: chord.mods,
-                timestamp: ProcessInfo.processInfo.systemUptime,
-                windowNumber: number, context: nil,
-                characters: chord.chars, charactersIgnoringModifiers: chord.ignoring,
-                isARepeat: false, keyCode: chord.code
-            ) else { continue }
-            Agent.sent.append(event)
-            if Agent.sent.count > 64 { Agent.sent.removeFirst(Agent.sent.count - 64) }
-            if type == .keyDown { web.keyDown(with: event) } else { web.keyUp(with: event) }
-        }
+        postNativeKey(chord, to: web)
         done()
     }
 
     // MARK: - looking
 
-    /// The page as it is on screen, one pixel per CSS pixel: a point on the
-    /// picture is a point for `a.click`. `rect`, in the page's CSS pixels,
-    /// for one element's part of it.
-    /// `density`: pixels to a page pixel — below 1 for a smaller picture,
-    /// 2 for a closer look. The coordinates reported stay the page's.
-    private func picture(_ web: WKWebView, of rect: CGRect?, quality: Double, density: Double = 1, ticket: Ticket, _ answer: @escaping ([String: Any]) -> Void) {
+    /// Captures the page (or a CSS-pixel `rect`), optionally draws Set-of-Mark
+    /// `[rN]` badges and encodes JPEG/WebP off `@MainActor`, writing directly
+    /// to `path` when given or returning base64 otherwise.
+    private func picture(
+        _ web: WKWebView,
+        of rect: CGRect?,
+        quality: Double,
+        density: Double = 1,
+        format: String = "jpeg",
+        maxDim: Int? = nil,
+        path: String? = nil,
+        marks: [Agent.Mark] = [],
+        ticket: Ticket,
+        _ answer: @escaping ([String: Any]) -> Void
+    ) {
         let scale = web.pageZoom * web.magnification
         let whole = CGRect(x: 0, y: 0, width: web.bounds.width / scale, height: web.bounds.height / scale)
         let area = (rect ?? whole).intersection(whole)
         guard !area.isNull, area.width >= 1, area.height >= 1 else { answer(["error": "that is not on screen — scroll to it first"]); return }
-        // Never past 2400 pixels a side, however close the look.
-        let density = min(density, 2400 / max(area.width, area.height))
-        let size = NSSize(width: (area.width * density).rounded(), height: (area.height * density).rounded())
+        let ceiling = Double(max(64, min(2400, maxDim ?? 2400)))
+        let effectiveDensity = min(density, ceiling / max(area.width, area.height))
+        let size = NSSize(width: max(1, (area.width * effectiveDensity).rounded()), height: max(1, (area.height * effectiveDensity).rounded()))
         let shot = WKSnapshotConfiguration()
         shot.afterScreenUpdates = true
         if rect != nil {
@@ -1209,9 +1807,23 @@ extension Bench {
                 let top = Int(area.minY)
                 let pageWidth = Int(area.width.rounded())
                 let pageHeight = Int(area.height.rounded())
+                let cropOrigin = area.origin
+                let wantedFormat = format == "webp" ? "webp" : "jpeg"
+                let outPath = path
+                let capturedMarks = marks
                 Task { @MainActor in
                     let encodeTask = Task.detached(priority: .userInitiated) {
-                        Agent.encodeJPEG(cgImage, width: targetWidth, height: targetHeight, quality: clampedQuality)
+                        Agent.encodeSnapshot(
+                            cgImage,
+                            width: targetWidth,
+                            height: targetHeight,
+                            quality: clampedQuality,
+                            format: wantedFormat,
+                            marks: capturedMarks,
+                            cropOrigin: cropOrigin,
+                            density: effectiveDensity,
+                            path: outPath
+                        )
                     }
                     ticket.onCancel { encodeTask.cancel() }
                     let encoded = await encodeTask.value
@@ -1220,9 +1832,28 @@ extension Bench {
                         answer(["error": "no picture"])
                         return
                     }
-                    answer(["jpeg": encoded, "width": targetWidth, "height": targetHeight,
-                            "left": left, "top": top, "pageWidth": pageWidth,
-                            "pageHeight": pageHeight, "density": density])
+                    var out: [String: Any] = [
+                        "width": targetWidth,
+                        "height": targetHeight,
+                        "bytes": encoded.bytes,
+                        "format": encoded.format,
+                        "left": left,
+                        "top": top,
+                        "pageWidth": pageWidth,
+                        "pageHeight": pageHeight,
+                        "density": effectiveDensity,
+                    ]
+                    if !capturedMarks.isEmpty { out["annotated"] = true }
+                    if let saved = encoded.path {
+                        out["path"] = saved
+                    } else if let b64 = encoded.base64 {
+                        if encoded.format == "webp" {
+                            out["webp"] = b64
+                        } else {
+                            out["jpeg"] = b64
+                        }
+                    }
+                    answer(out)
                 }
             }
         }
@@ -1539,16 +2170,57 @@ enum Agent {
     return !!(document.body && document.body.innerText.indexOf(text) >= 0);
     """#
 
-    /// Event-driven wait for a selector or visible text: checks immediately,
-    /// then uses MutationObserver for <5 ms resolution when the DOM mutates.
+    /// Event-driven wait for selector, visible text, or URL substring (with
+    /// optional `gone: true` inversion). Throttled to 32 ms to avoid reflow
+    /// storms on busy SPAs, uses `textContent` as a fast negative filter before
+    /// `innerText`, and exposes `window.__claudeCancelWait(id)` for clean
+    /// observer teardown on cancellation.
     static let watchPresent = #"""
     return await new Promise(function (resolve) {
+      function queryDeep(sel) {
+        var direct = document.querySelector(sel);
+        if (direct) return direct;
+        var stack = [document.documentElement];
+        while (stack.length) {
+          var n = stack.pop();
+          if (!n) continue;
+          if (n.shadowRoot) {
+            var hit = n.shadowRoot.querySelector(sel);
+            if (hit) return hit;
+            var sk = n.shadowRoot.children;
+            if (sk) for (var i = sk.length - 1; i >= 0; i--) stack.push(sk[i]);
+          }
+          var kids = n.children;
+          if (kids) for (var j = kids.length - 1; j >= 0; j--) stack.push(kids[j]);
+        }
+        return null;
+      }
       function check() {
-        if (selector) return !!document.querySelector(selector);
-        return !!(document.body && document.body.innerText.indexOf(text) >= 0);
+        var matched = true;
+        if (urlPattern) {
+          var urlOk = location.href.indexOf(urlPattern) >= 0;
+          if (gone && !selector && !text) return !urlOk;
+          if (!urlOk) return false;
+        }
+        if (selector) {
+          var hasSel = !!queryDeep(selector);
+          matched = matched && (gone ? !hasSel : hasSel);
+        }
+        if (text) {
+          var body = document.body;
+          var hasText = false;
+          if (body) {
+            var raw = body.textContent || '';
+            if (raw.indexOf(text) >= 0 || text.indexOf('\n') >= 0) {
+              hasText = (body.innerText || '').indexOf(text) >= 0;
+            }
+          }
+          matched = matched && (gone ? !hasText : hasText);
+        }
+        return matched;
       }
       try {
-        if (check()) { resolve({ found: true }); return; }
+        if (check()) { resolve({ found: true, url: location.href }); return; }
       } catch (e) {
         resolve({ syntaxError: String(e && e.message ? (e.name || 'SyntaxError') + ': ' + e.message : e) });
         return;
@@ -1556,47 +2228,59 @@ enum Agent {
       var ms = Number(timeoutMs) || 0;
       if (ms <= 0) { resolve({ found: false }); return; }
       var done = false, observer = null, timer = null, tick = null, defer = null, last = -100;
+      window.__claudeWaits = window.__claudeWaits || {};
+      window.__claudeCancelWait = window.__claudeCancelWait || function (id) {
+        var fn = window.__claudeWaits && window.__claudeWaits[id];
+        if (fn) { delete window.__claudeWaits[id]; try { fn(); } catch (e) {} }
+      };
       function finish(result) {
         if (done) return;
         done = true;
+        if (waitId && window.__claudeWaits) delete window.__claudeWaits[waitId];
         if (observer) { try { observer.disconnect(); } catch (e) {} observer = null; }
         if (timer) { clearTimeout(timer); timer = null; }
         if (tick) { clearInterval(tick); tick = null; }
         if (defer) { clearTimeout(defer); defer = null; }
         window.removeEventListener('load', probe);
+        window.removeEventListener('popstate', probe);
+        window.removeEventListener('hashchange', probe);
         resolve(result);
       }
+      if (waitId) window.__claudeWaits[waitId] = function () { finish({ found: false, cancelled: true }); };
       function probe() {
         if (done) return;
         last = performance.now();
         try {
-          if (check()) finish({ found: true });
+          if (check()) finish({ found: true, url: location.href });
         } catch (e) {
           finish({ syntaxError: String(e && e.message ? (e.name || 'SyntaxError') + ': ' + e.message : e) });
         }
       }
       function onMutation() {
         if (done) return;
-        if (selector) { probe(); return; }
         var elapsed = performance.now() - last;
-        if (elapsed >= 16) {
+        if (elapsed >= 32) {
           if (defer) { clearTimeout(defer); defer = null; }
           probe();
         } else if (!defer) {
-          defer = setTimeout(function () { defer = null; probe(); }, Math.max(1, 16 - elapsed));
+          defer = setTimeout(function () { defer = null; probe(); }, Math.max(1, 32 - elapsed));
         }
       }
-      try {
-        observer = new MutationObserver(onMutation);
-        observer.observe(document.documentElement || document, {
-          childList: true,
-          subtree: true,
-          characterData: true,
-          attributes: true
-        });
-      } catch (e) {}
+      if (selector || text) {
+        try {
+          observer = new MutationObserver(onMutation);
+          observer.observe(document.documentElement || document, {
+            childList: true,
+            subtree: true,
+            characterData: !!text,
+            attributes: !!selector
+          });
+        } catch (e) {}
+      }
       window.addEventListener('load', probe);
-      tick = setInterval(probe, 250);
+      window.addEventListener('popstate', probe);
+      window.addEventListener('hashchange', probe);
+      tick = setInterval(probe, urlPattern ? 100 : 250);
       timer = setTimeout(function () { finish({ found: false }); }, ms);
     });
     """#
@@ -1674,14 +2358,19 @@ enum Agent {
       // What is heard stays in here: the page can ask for a copy, as it
       // could read its own console anyway, but can't change what was heard
       // or what is open — a.wait's idle and a.console go by these.
-      var log = [], net = [], open = new Map(), serial = 0;
-      function keep(list, item, max) { list.push(item); if (list.length > max) list.shift(); }
+      var log = [], net = [], open = new Map(), serial = 0, errCount = 0, netFailCount = 0;
+      function keep(list, item, max) {
+        list.push(item);
+        if (list.length > max) list.shift();
+        if (list === net && (item.failed || (item.status && item.status >= 400))) netFailCount++;
+      }
       function show(x) {
         if (typeof x === 'string') return x;
         if (x instanceof Error) return x.stack && x.stack.indexOf(x.message) >= 0 ? x.name + ': ' + x.message + '\n' + x.stack : x.name + ': ' + x.message + (x.stack ? '\n' + x.stack : '');
         try { var s = JSON.stringify(x); return s === undefined ? String(x) : s; } catch (e) { return String(x); }
       }
       function say(level, parts) {
+        if (level === 'error' || level === 'exception') errCount++;
         keep(log, { level: level, time: Date.now(), text: Array.prototype.map.call(parts, show).join(' ').slice(0, 4000) }, 1000);
       }
       function copy(list) { return list.map(function (e) { return Object.assign({}, e); }); }
@@ -1690,9 +2379,13 @@ enum Agent {
         read: function (which, clear) {
           var list = which === 'net' ? net : log;
           var out = copy(list);
-          if (clear) list.length = 0;
+          if (clear) {
+            list.length = 0;
+            if (which === 'net') netFailCount = 0; else errCount = 0;
+          }
           return out;
         },
+        stats: function () { return { errors: errCount, netFailed: netFailCount }; },
         // How many requests are open, split by whether they have been for
         // `longer` milliseconds or more.
         open: function (longer) {
@@ -1765,6 +2458,34 @@ enum Agent {
     /// The hook put in at the start of a page.
     static func hookAtStart(always: Bool) -> String { "(" + hook + ")(\(always), 'start');" }
 
+    /// Lazily installs the console/network hook in `.page` world (used before
+    /// `a.wait idle:true` on non-localhost user tabs).
+    static let ensureHook = "(" + hook + ")(true, 'now'); return { ok: true };"
+
+    /// Lightweight page-world status probe run concurrently with `a.read` to
+    /// collect console errors, failed network requests, and WebMCP tools.
+    static let pageStatus = #"""
+    var b = window[Symbol.for('search.claude')];
+    var st = b && typeof b.stats === 'function' ? b.stats() : null;
+    if (!st && b && typeof b.read === 'function') {
+      var logs = b.read('log', false), nets = b.read('net', false);
+      st = {
+        errors: logs.filter(function (e) { return e.level === 'error' || e.level === 'exception'; }).length,
+        netFailed: nets.filter(function (e) { return e.failed || (e.status && e.status >= 400); }).length
+      };
+    }
+    var wm = [];
+    try {
+      var mc = navigator && navigator.modelContext;
+      if (mc && typeof mc.getTools === 'function') {
+        wm = Array.from(mc.getTools() || []).map(function (t) { return t && t.name ? String(t.name) : ''; }).filter(Boolean);
+      } else if (mc && Array.isArray(mc.tools)) {
+        wm = mc.tools.map(function (t) { return t && t.name ? String(t.name) : ''; }).filter(Boolean);
+      }
+    } catch (e) {}
+    return { errors: st ? (st.errors || 0) : 0, netFailed: st ? (st.netFailed || 0) : 0, webmcp: wm };
+    """#
+
     /// The console, as `hook` heard it.
     static let console = "var box = (" + hook + ")(true, 'now');\n" + #"""
     if (!box || typeof box.read !== 'function') return { since: 'now', messages: [] };
@@ -1792,23 +2513,18 @@ enum Agent {
     /// bootstrapped with `window.__claude` (e.g. after a silent same-URL reload).
     static let pageCold = "__searchClaudeCold"
 
-    /// Fast-path stub for frames where `window.__claude` is already cached.
+    /// Fast-path stub for frames where `window.__claude` v2 is already cached.
     static let pageFast = #"""
-    if (typeof window.__claude === 'object' && window.__claude && window.__claude.v === 1 && typeof window.__claude.run === 'function') {
+    if (typeof window.__claude === 'object' && window.__claude && window.__claude.v === 2 && typeof window.__claude.run === 'function') {
       return window.__claude.run(op, args);
     }
     return { __searchClaudeCold: true };
     """#
 
-    /// Reading, finding, filling, scrolling and pointing, in Search's world.
-    /// Bootstrapped once per frame onto `window.__claude = { v: 1, run }` and
-    /// immediately invoked in the same evaluation on cold frames.
-    /// Refs are kept here, per element, for as long as the element lives.
-    /// Frames from the same site are read as part of the page; a frame from
-    /// another site is run through this on its own (see Bench.everywhere),
-    /// its refs named after it.
+    /// Reading, finding, semantic matching, auto-waiting, filling, scrolling,
+    /// reader extraction, and pointing, in Search's isolated `Web.world`.
     static let page = #"""
-    if (!(typeof window.__claude === 'object' && window.__claude && window.__claude.v === 1 && typeof window.__claude.run === 'function')) {
+    if (!(typeof window.__claude === 'object' && window.__claude && window.__claude.v === 2 && typeof window.__claude.run === 'function')) {
       window.__claude = (function () {
         var S = { byId: new Map(), ids: new WeakMap(), next: 1 };
         function refOf(el) {
@@ -1822,20 +2538,9 @@ enum Agent {
           if (!el || !el.isConnected) throw new Error('ref ' + ref + ' is gone — read the page again');
           return el;
         }
-        function target(args) {
-          if (args.ref) return byRef(args.ref);
-          if (args.selector) {
-            var el = document.querySelector(args.selector);
-            if (!el) throw new Error('nothing matches ' + args.selector);
-            return el;
-          }
-          throw new Error('needs a ref or a selector');
-        }
         function clean(s, n) { s = (s || '').replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n - 1) + '…' : s; }
         function win(el) { return (el.ownerDocument && el.ownerDocument.defaultView) || window; }
         function frameDoc(f) { try { var d = f.contentDocument; return d && d.documentElement ? d : null; } catch (e) { return null; } }
-        // Detects any cross-origin, opaque/sandboxed, non-http(s), nested, or
-        // unattached child frame so Swift can skip `_frames:` IPC when none exist.
         function hasCrossOriginFrames(w, d, depth) {
           if (depth > 8) return true;
           try {
@@ -1860,7 +2565,6 @@ enum Agent {
             return true;
           }
         }
-        // Where an element of a frame from the same site is on the top page.
         function box(el) {
           var r = el.getBoundingClientRect(), x = 0, y = 0, w = win(el);
           try {
@@ -1877,24 +2581,92 @@ enum Agent {
           var st = win(el).getComputedStyle(el);
           return st.visibility !== 'hidden' && st.display !== 'none' && st.opacity !== '0';
         }
-        // What is under a point of the top page, through frames from the same site.
+        function inView(r) {
+          return r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth;
+        }
+        function isHiddenContainer(el) {
+          if (el.hidden || el.hasAttribute('inert') || el.getAttribute('aria-hidden') === 'true') return true;
+          if (el.style && (el.style.display === 'none' || el.style.visibility === 'hidden')) return true;
+          var t = el.tagName;
+          if (t !== 'HTML' && t !== 'BODY' && el.offsetParent === null) {
+            try {
+              var st = win(el).getComputedStyle(el);
+              if (st.display === 'none') return true;
+            } catch (e) {}
+          }
+          return false;
+        }
+        function normToCss(norm) {
+          var nx = Math.max(0, Math.min(1000, Number(norm[0])));
+          var ny = Math.max(0, Math.min(1000, Number(norm[1])));
+          return {
+            x: Math.min(Math.max(0, innerWidth - 0.5), (nx / 1000) * innerWidth),
+            y: Math.min(Math.max(0, innerHeight - 0.5), (ny / 1000) * innerHeight)
+          };
+        }
+        // Hit-test piercing both open Shadow DOM and same-origin iframes.
         function hitAt(x, y) {
           var h = document.elementFromPoint(x, y), ox = 0, oy = 0;
-          while (h && (h.tagName === 'IFRAME' || h.tagName === 'FRAME')) {
-            var d = frameDoc(h);
-            if (!d) break;
-            var r = h.getBoundingClientRect();
-            ox += r.left + h.clientLeft; oy += r.top + h.clientTop;
-            var inner = d.elementFromPoint(x - ox, y - oy);
-            if (!inner) break;
-            h = inner;
+          for (var guard = 0; guard < 16 && h; guard++) {
+            if (h.shadowRoot && typeof h.shadowRoot.elementFromPoint === 'function') {
+              var sh = h.shadowRoot.elementFromPoint(x - ox, y - oy);
+              if (sh && sh !== h) { h = sh; continue; }
+            }
+            if (h.tagName === 'IFRAME' || h.tagName === 'FRAME') {
+              var d = frameDoc(h);
+              if (!d) break;
+              var r = h.getBoundingClientRect();
+              ox += r.left + h.clientLeft; oy += r.top + h.clientTop;
+              var inner = d.elementFromPoint(x - ox, y - oy);
+              if (!inner) break;
+              h = inner;
+              continue;
+            }
+            break;
           }
           return h;
         }
+        // Active element piercing both open Shadow DOM and same-origin iframes.
         function deepActive() {
           var a = document.activeElement;
-          while (a && (a.tagName === 'IFRAME' || a.tagName === 'FRAME')) { var d = frameDoc(a); if (!d) break; a = d.activeElement; }
+          for (var guard = 0; guard < 16 && a; guard++) {
+            if (a.shadowRoot && a.shadowRoot.activeElement) { a = a.shadowRoot.activeElement; continue; }
+            if (a.tagName === 'IFRAME' || a.tagName === 'FRAME') {
+              var d = frameDoc(a);
+              if (!d || !d.activeElement) break;
+              a = d.activeElement;
+              continue;
+            }
+            break;
+          }
           return a;
+        }
+        function queryDeep(sel) {
+          var direct = document.querySelector(sel);
+          if (direct) return direct;
+          var stack = [document.documentElement];
+          while (stack.length) {
+            var n = stack.pop();
+            if (!n) continue;
+            if (n.shadowRoot) {
+              var sh = n.shadowRoot.querySelector(sel);
+              if (sh) return sh;
+              var sk = n.shadowRoot.children;
+              if (sk) for (var i = sk.length - 1; i >= 0; i--) stack.push(sk[i]);
+            }
+            if (n.tagName === 'IFRAME' || n.tagName === 'FRAME') {
+              var d = frameDoc(n);
+              if (d) {
+                var fh = d.querySelector(sel);
+                if (fh) return fh;
+                stack.push(d.documentElement);
+              }
+              continue;
+            }
+            var kids = n.children;
+            if (kids) for (var j = kids.length - 1; j >= 0; j--) stack.push(kids[j]);
+          }
+          return null;
         }
         function selectOf(el) { return el ? (el.tagName === 'SELECT' ? el : (el.closest && el.closest('select'))) : null; }
         function draggableOf(el) {
@@ -1924,24 +2696,46 @@ enum Agent {
           return null;
         }
         var ACTIVE = { link: 1, button: 1, textbox: 1, searchbox: 1, checkbox: 1, radio: 1, slider: 1, combobox: 1, clickable: 1, tab: 1, menuitem: 1, option: 1, switch: 1, menuitemcheckbox: 1, menuitemradio: 1, spinbutton: 1, treeitem: 1, listbox: 1, file: 1 };
+        var SKIP = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1, SVG: 1, svg: 1, HEAD: 1 };
+        // Fast text extraction without forcing WebKit `innerText` full layout flush.
+        function fastText(el, maxLen) {
+          if (!el) return '';
+          if (!el.childElementCount) return clean(el.textContent, maxLen);
+          var parts = [], total = 0, cap = maxLen + 40;
+          var stack = [];
+          for (var i = el.childNodes.length - 1; i >= 0; i--) stack.push(el.childNodes[i]);
+          while (stack.length && total < cap) {
+            var n = stack.pop();
+            if (n.nodeType === 3) {
+              var s = n.nodeValue;
+              if (s && /\S/.test(s)) { parts.push(s); total += s.length; }
+            } else if (n.nodeType === 1) {
+              if (SKIP[n.tagName]) continue;
+              if (n.hidden || n.getAttribute('aria-hidden') === 'true') continue;
+              if (n.style && (n.style.display === 'none' || n.style.visibility === 'hidden')) continue;
+              for (var j = n.childNodes.length - 1; j >= 0; j--) stack.push(n.childNodes[j]);
+            }
+          }
+          return clean(parts.join(' '), maxLen);
+        }
         function name(el) {
           var l = el.getAttribute('aria-label');
           if (l) return clean(l, 100);
           var by = el.getAttribute('aria-labelledby');
-          if (by) { var t = by.split(' ').map(function (i) { var n = el.ownerDocument.getElementById(i); return n ? n.innerText : ''; }).join(' '); if (t.trim()) return clean(t, 100); }
-          if (el.labels && el.labels.length) return clean(Array.prototype.map.call(el.labels, function (x) { return x.innerText; }).join(' '), 100);
+          if (by) { var t = by.split(' ').map(function (i) { var n = el.ownerDocument.getElementById(i); return n ? fastText(n, 100) : ''; }).join(' '); if (t.trim()) return clean(t, 100); }
+          if (el.labels && el.labels.length) return clean(Array.prototype.map.call(el.labels, function (x) { return fastText(x, 100); }).join(' '), 100);
           if (el.tagName === 'IMG') return clean(el.alt, 100);
           if (el.tagName === 'INPUT' && /^(submit|button|reset)$/i.test(el.type)) return clean(el.value, 100);
-          var text = clean(el.innerText || el.textContent, 100);
+          var text = fastText(el, 100);
           if (text) return text;
           var img = el.querySelector && el.querySelector('img[alt]');
           return clean(el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('name') || (img ? img.alt : ''), 100);
         }
-        function place(r) {
-          var inView = r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth;
-          return inView ? ' @' + Math.round(r.left + r.width / 2) + ',' + Math.round(r.top + r.height / 2) : ' (offscreen)';
+        function place(r, showCoords) {
+          if (!inView(r)) return ' (offscreen)';
+          return showCoords === false ? '' : ' @' + Math.round(r.left + r.width / 2) + ',' + Math.round(r.top + r.height / 2);
         }
-        function line(el, r, rl) {
+        function line(el, r, rl, showCoords) {
           var s = '[' + refOf(el) + '] ' + rl;
           if (rl === 'heading') s += ' h' + el.tagName.slice(1);
           var n = name(el);
@@ -1965,13 +2759,11 @@ enum Agent {
           if (el.ownerDocument.activeElement === el) s += ' focused';
           if (rl === 'link') { var h = el.getAttribute('href') || ''; if (h && h.indexOf('javascript:') !== 0) s += ' → ' + clean(h, 80); }
           if (win(el) !== window) s += ' (in a frame)';
-          return s + place(r);
+          return s + place(r, showCoords);
         }
         function hiddenFile(el, r) {
-          return line(el, r, 'file').replace(/ @-?\d+,-?\d+$| \(offscreen\)$/, '') + ' (hidden: upload_file and upload_image still put files in it)';
+          return line(el, r, 'file', false).replace(/ \(offscreen\)$/, '') + ' (hidden: a.upload still puts files in it)';
         }
-        // Every element under root, into shadow roots and frames from the same
-        // site; each() returning false skips what is under that element.
         function walk(root, each, includeRoot) {
           if (!root) return;
           var stack = [root];
@@ -1988,23 +2780,221 @@ enum Agent {
             if (node.shadowRoot) for (var i = node.shadowRoot.children.length - 1; i >= 0; i--) stack.push(node.shadowRoot.children[i]);
           }
         }
+        function roleMatches(rl, wantRole) {
+          if (!wantRole) return true;
+          if (!rl) return false;
+          var w = String(wantRole).toLowerCase(), r = String(rl).toLowerCase();
+          if (w === r) return true;
+          if (w === 'input') return r === 'textbox' || r === 'searchbox' || r === 'combobox' || r === 'checkbox' || r === 'radio' || r === 'slider' || r === 'spinbutton';
+          if (w === 'field') return r === 'textbox' || r === 'searchbox' || r === 'combobox';
+          return false;
+        }
+        var FILLABLE = { textbox: 1, searchbox: 1, combobox: 1, checkbox: 1, radio: 1, slider: 1, spinbutton: 1 };
+        function findMatch(args, allowHiddenFile, verb) {
+          var want = clean(String(args.match || ''), 200).toLowerCase();
+          var wantRole = args.role ? String(args.role).toLowerCase() : '';
+          var exact = args.exact === true;
+          var tokens = want ? want.split(/\s+/).filter(Boolean) : [];
+          var hits = [];
+          walk(document.documentElement, function (el) {
+            var t = el.tagName;
+            if (SKIP[t]) return false;
+            var isFile = t === 'INPUT' && el.type === 'file';
+            if (!isFile && isHiddenContainer(el)) return false;
+            // Skip `<label>` elements bound to a form control — the control already carries the label as its accessible name.
+            // Return undefined (not false) so `walk` still visits any `<input>` nested inside `<label>`.
+            if (t === 'LABEL' && el.control) return;
+            var rl = role(el);
+            if (wantRole && !roleMatches(rl, wantRole)) return;
+            var r = box(el);
+            var shown = visible(el, r);
+            if (!shown && !(allowHiddenFile && isFile)) return;
+            var elName = rl ? name(el) : '';
+            var ph = el.getAttribute('placeholder') || '';
+            var ti = el.getAttribute('title') || '';
+            var al = el.getAttribute('aria-label') || '';
+            var directText = '';
+            if (!rl) {
+              directText = Array.prototype.filter.call(el.childNodes, function (n) { return n.nodeType === 3; }).map(function (n) { return n.textContent; }).join(' ').trim();
+              if (!directText) return;
+              rl = 'text';
+            }
+            var score = 0;
+            if (want) {
+              var nLow = elName.toLowerCase(), phLow = ph.toLowerCase(), tiLow = ti.toLowerCase(), alLow = al.toLowerCase(), dLow = directText.toLowerCase();
+              if (nLow === want || alLow === want || phLow === want || tiLow === want || (rl === 'text' && dLow === want)) {
+                score = 100;
+              } else if (exact) {
+                return;
+              } else if ((nLow && nLow.indexOf(want) === 0) || (alLow && alLow.indexOf(want) === 0) || (phLow && phLow.indexOf(want) === 0)) {
+                score = 60;
+              } else {
+                var hay = (nLow + ' ' + alLow + ' ' + phLow + ' ' + tiLow + ' ' + dLow + ' ' + (el.id || '').toLowerCase() + ' ' + (el.getAttribute('name') || '').toLowerCase() + ' ' + rl).trim();
+                if (hay.indexOf(want) >= 0) {
+                  score = 40;
+                } else if (tokens.length > 1) {
+                  var matched = 0;
+                  for (var i = 0; i < tokens.length; i++) if (hay.indexOf(tokens[i]) >= 0) matched++;
+                  if (matched === tokens.length) score = 25 + matched;
+                }
+              }
+              if (!score) return;
+            } else {
+              score = 50;
+            }
+            // Decisive bonus for interactive elements over bare text/headings.
+            if (ACTIVE[rl]) score += 25;
+            if (shown && inView(r)) score += 3;
+            hits.push({ el: el, r: r, rl: rl, score: score });
+          });
+          if (verb === 'a.fill' && !wantRole) {
+            var fillable = hits.filter(function (h) { return FILLABLE[h.rl] || h.el.isContentEditable; });
+            if (fillable.length) hits = fillable;
+          }
+          hits.sort(function (a, b) { return b.score - a.score; });
+          if (!hits.length) {
+            var err = new Error('no element matches "' + (args.match || args.role) + '"');
+            err.notFound = true;
+            throw err;
+          }
+          if (args.nth != null) {
+            var idx = Number(args.nth);
+            if (idx < 0) idx = hits.length + idx;
+            if (isNaN(idx) || idx < 0 || idx >= hits.length) {
+              throw new Error('nth ' + args.nth + ' out of range (' + hits.length + ' matches for "' + (args.match || args.role) + '")');
+            }
+            return hits[idx].el;
+          }
+          if (hits.length === 1) return hits[0].el;
+          if (hits[0].score - hits[1].score >= 20) return hits[0].el;
+          var cands = hits.slice(0, 5).map(function (h) { return line(h.el, h.r, h.rl, false); }).join(' | ');
+          var amb = new Error('ambiguous match "' + (args.match || args.role) + '" (' + hits.length + ' matches, pass ref or nth): ' + cands);
+          amb.ambiguous = true;
+          throw amb;
+        }
+        function targetOnce(args, allowHiddenFile, verb) {
+          if (args.ref) return byRef(args.ref);
+          if (args.selector) {
+            var el = queryDeep(args.selector);
+            if (!el) {
+              var e = new Error('nothing matches ' + args.selector);
+              e.notFound = true;
+              throw e;
+            }
+            return el;
+          }
+          if (args.match != null || args.role != null) {
+            return findMatch(args, allowHiddenFile, verb);
+          }
+          throw new Error('needs a ref, selector, or match');
+        }
+        function resolveTarget(args, allowHiddenFile, verb) {
+          try {
+            return targetOnce(args, allowHiddenFile, verb);
+          } catch (e) {
+            var ms = Number(args.waitMs) || 0;
+            if (!e.notFound || ms <= 0 || (!args.selector && args.match == null && args.role == null)) throw e;
+            return new Promise(function (resolve, reject) {
+              var done = false, obs = null, timer = null, tick = null, defer = null, last = -100, lastErr = e;
+              function finish(ok, val) {
+                if (done) return;
+                done = true;
+                if (obs) { try { obs.disconnect(); } catch (x) {} obs = null; }
+                if (timer) { clearTimeout(timer); timer = null; }
+                if (tick) { clearInterval(tick); tick = null; }
+                if (defer) { clearTimeout(defer); defer = null; }
+                if (ok) resolve(val); else reject(val);
+              }
+              function probe() {
+                if (done) return;
+                last = performance.now();
+                try {
+                  var found = targetOnce(args, allowHiddenFile, verb);
+                  if (found) { finish(true, found); return; }
+                } catch (err) {
+                  lastErr = err;
+                  if (!err.notFound) { finish(false, err); return; }
+                }
+              }
+              function onMut() {
+                if (done) return;
+                var elapsed = performance.now() - last;
+                if (elapsed >= 32) {
+                  if (defer) { clearTimeout(defer); defer = null; }
+                  probe();
+                } else if (!defer) {
+                  defer = setTimeout(function () { defer = null; probe(); }, Math.max(1, 32 - elapsed));
+                }
+              }
+              try {
+                obs = new MutationObserver(onMut);
+                obs.observe(document.documentElement || document, { childList: true, subtree: true, attributes: true, characterData: args.match != null });
+              } catch (x) {}
+              tick = setInterval(probe, 150);
+              timer = setTimeout(function () { finish(false, lastErr); }, ms);
+            });
+          }
+        }
+        function extractReaderText() {
+          function prose(el) {
+            var paragraphs = el.querySelectorAll('p');
+            if (paragraphs.length < 2) return 0;
+            var letters = 0;
+            for (var i = 0; i < paragraphs.length; i++) letters += (paragraphs[i].textContent || '').trim().length;
+            if (letters < 400) return 0;
+            var links = el.querySelectorAll('a').length;
+            return letters / (1 + links * 14);
+          }
+          var candidates = document.querySelectorAll('article, main, [role="main"], .post, .entry, .article, .content, #content, div, section');
+          var top = null, mark = 0;
+          for (var i = 0; i < candidates.length; i++) {
+            var score = prose(candidates[i]);
+            if (score > mark) { mark = score; top = candidates[i]; }
+          }
+          if (!top) return null;
+          var clone = top.cloneNode(true);
+          var clutter = clone.querySelectorAll('script,style,noscript,form,nav,aside,footer,button,input,select,textarea,[role="complementary"],[role="navigation"],[role="banner"],[aria-hidden="true"]');
+          for (var c = 0; c < clutter.length; c++) clutter[c].remove();
+          var h1 = document.querySelector('h1');
+          var heading = (h1 && fastText(h1, 200)) || document.title;
+          var blocks = clone.querySelectorAll('h1,h2,h3,h4,p,li,blockquote,pre');
+          var lines = [];
+          if (heading) lines.push('# ' + heading);
+          if (blocks.length) {
+            for (var b = 0; b < blocks.length; b++) {
+              var bt = clean(blocks[b].textContent, 4000);
+              if (!bt) continue;
+              if (b === 0 && bt === heading) continue;
+              var tag = blocks[b].tagName;
+              if (/^H[1-4]$/.test(tag)) lines.push('\n## ' + bt);
+              else if (tag === 'LI') lines.push('- ' + bt);
+              else lines.push(bt);
+            }
+          } else {
+            lines.push(clean(clone.textContent, 60000));
+          }
+          return lines.join('\n\n').trim();
+        }
         function header() {
           return document.title + ' — ' + location.href + '\nviewport ' + innerWidth + '×' + innerHeight + ', scrolled ' + Math.round(scrollY) + ' of ' + Math.max(0, document.documentElement.scrollHeight - innerHeight);
         }
-        var SKIP = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1, SVG: 1, svg: 1, HEAD: 1 };
 
         function run(op, args) {
           if (S.byId.size > 5000) S.byId.forEach(function (w, id) { if (!w.deref()) S.byId.delete(id); });
           var verb = op || args.verb;
           if (verb === 'a.read') {
             var all = args.filter === 'all';
+            var compact = args.compact === true;
+            var viewportOnly = args.viewportOnly != null ? !!args.viewportOnly : compact;
+            var showCoords = args.coords != null ? !!args.coords : !compact;
+            var includeRects = args.includeRects === true;
             var max = args.max || (all ? 600 : 400);
             var root, includeRoot = false;
             if (args.ref) {
               root = byRef(args.ref);
             } else if (args.selector) {
               try {
-                root = document.querySelector(args.selector);
+                root = queryDeep(args.selector);
               } catch (e) {
                 return { error: 'invalid selector: ' + args.selector };
               }
@@ -2013,17 +3003,23 @@ enum Agent {
             } else {
               root = document.documentElement;
             }
-            var out = [], count = 0, cut = false;
+            var out = [], rects = [], seenFiles = new Set(), hiddenFiles = [], count = 0, offscreen = 0, cut = false;
             walk(root, function (el) {
               var t = el.tagName;
               if (SKIP[t]) return false;
-              if (el.getAttribute('aria-hidden') === 'true') return false;
+              if (t === 'INPUT' && el.type === 'file') {
+                seenFiles.add(el);
+                var fr0 = box(el);
+                if (!visible(el, fr0)) { hiddenFiles.push({ el: el, r: fr0 }); return false; }
+              }
+              if (isHiddenContainer(el)) return false;
               if (t === 'IFRAME' || t === 'FRAME') {
                 var fr = box(el);
                 if (!visible(el, fr)) return false;
                 if (frameDoc(el)) return;
+                if (viewportOnly && !inView(fr)) { offscreen++; return false; }
                 if (count >= max) { cut = true; return false; }
-                out.push('[' + refOf(el) + '] frame from another site ' + clean(el.src, 80) + ' — read on its own, below' + place(fr));
+                out.push('[' + refOf(el) + '] frame from another site ' + clean(el.src, 80) + ' — read on its own, below' + place(fr, showCoords));
                 count++;
                 return false;
               }
@@ -2032,27 +3028,40 @@ enum Agent {
               if (!all && !ACTIVE[rl] && rl !== 'heading' && rl !== 'dialog' && rl !== 'alert') return;
               var r = box(el);
               if (!visible(el, r)) return false;
+              if (viewportOnly && !inView(r)) {
+                offscreen++;
+                if (rl === 'link' || rl === 'button') return false;
+                return;
+              }
               if (count >= max) { cut = true; return false; }
-              out.push(line(el, r, rl));
+              var id = refOf(el);
+              out.push(line(el, r, rl, showCoords));
+              if (includeRects && ACTIVE[rl] && inView(r)) {
+                rects.push({ ref: id, x: r.left, y: r.top, w: r.width, h: r.height });
+              }
               count++;
               if (rl === 'link' || rl === 'button') return false;
             }, includeRoot);
-            // A file field is often hidden behind a button of the page's own, and
-            // it is still where files go (upload_file, upload_image) — listed as
-            // Claude in Chrome lists it, hidden or not.
-            var files = root.querySelectorAll ? Array.prototype.slice.call(root.querySelectorAll('input[type=file]')) : [];
-            if (includeRoot && root.matches && root.matches('input[type=file]')) files.unshift(root);
-            files.forEach(function (el) {
+            // Also catch hidden file inputs inside pruned `display:none` wrappers.
+            var domFiles = root.querySelectorAll ? Array.prototype.slice.call(root.querySelectorAll('input[type=file]')) : [];
+            if (includeRoot && root.matches && root.matches('input[type=file]')) domFiles.unshift(root);
+            domFiles.forEach(function (el) {
+              if (seenFiles.has(el)) return;
+              seenFiles.add(el);
               var r = box(el);
-              if (visible(el, r)) return;
+              if (!visible(el, r)) hiddenFiles.push({ el: el, r: r });
+            });
+            hiddenFiles.forEach(function (item) {
               if (count >= max) { cut = true; return; }
-              out.push(hiddenFile(el, r));
+              out.push(hiddenFile(item.el, item.r));
               count++;
             });
             var text = header() + '\n' + out.join('\n');
             if (cut) text += '\n… more than ' + max + ' — read a part with ref, or use find';
             var hasFrames = !args.ref && !args.selector && window === window.top && hasCrossOriginFrames(window, document, 0);
-            return { page: text, count: count, hasFrames: hasFrames };
+            var res = { page: text, count: count, offscreen: offscreen, hasFrames: hasFrames };
+            if (includeRects) res.rects = rects;
+            return res;
           }
           if (verb === 'a.find') {
             var q = String(args.query || '').toLowerCase().split(/\s+/).filter(Boolean);
@@ -2061,6 +3070,8 @@ enum Agent {
             walk(document.documentElement, function (el) {
               var t = el.tagName;
               if (SKIP[t]) return false;
+              var isFile = t === 'INPUT' && el.type === 'file';
+              if (!isFile && isHiddenContainer(el)) return false;
               var rl = role(el);
               var own = rl ? (name(el) + ' ' + (el.getAttribute('placeholder') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + rl + ' ' + (el.id || '') + ' ' + (el.getAttribute('name') || '')) : '';
               if (!own) {
@@ -2075,51 +3086,68 @@ enum Agent {
               var r = box(el);
               var shown = visible(el, r);
               if (!shown && rl !== 'file') return;
-              hits.push({ score: score + (ACTIVE[rl] ? 0.5 : 0), line: !shown ? hiddenFile(el, r) : rl === 'text' ? '[' + refOf(el) + '] text "' + clean(own, 120) + '"' + place(r) : line(el, r, rl) });
+              hits.push({ score: score + (ACTIVE[rl] ? 0.5 : 0), line: !shown ? hiddenFile(el, r) : rl === 'text' ? '[' + refOf(el) + '] text "' + clean(own, 120) + '"' + place(r, true) : line(el, r, rl, true) });
             });
             hits.sort(function (a, b) { return b.score - a.score; });
             var hasFrames = window === window.top && hasCrossOriginFrames(window, document, 0);
             return { found: hits.slice(0, args.max || 20).map(function (h) { return h.line; }), total: hits.length, hasFrames: hasFrames };
           }
           if (verb === 'a.text') {
-            var node = args.ref ? byRef(args.ref) : (document.querySelector('article, main, [role=main]') || document.body);
-            var txt = (node && node.innerText) || '';
             var limit = args.max || 60000;
-            return { title: document.title, url: location.href, text: txt.length > limit ? txt.slice(0, limit) : txt, truncated: txt.length > limit };
+            var mode = String(args.mode || 'text').toLowerCase();
+            if (mode === 'reader' && !args.ref && !args.selector) {
+              var extracted = extractReaderText();
+              if (extracted) {
+                return { title: document.title, url: location.href, mode: 'reader', text: extracted.length > limit ? extracted.slice(0, limit) : extracted, truncated: extracted.length > limit };
+              }
+            }
+            var node = args.ref ? byRef(args.ref) : (args.selector ? queryDeep(args.selector) : (document.querySelector('article, main, [role=main]') || document.body));
+            var txt = (node && node.innerText) || '';
+            return { title: document.title, url: location.href, mode: 'text', text: txt.length > limit ? txt.slice(0, limit) : txt, truncated: txt.length > limit };
           }
           if (verb === 'a.active') {
             var a = deepActive();
             var sel = selectOf(a);
             return { select: !!sel, ref: sel ? refOf(sel) : (a && a !== document.body ? refOf(a) : null) };
           }
-          if (verb === 'a.point' || verb === 'a.focus' || verb === 'a.at' || verb === 'a.rect') {
-            var el = null, x, y;
-            if (verb === 'a.at') {
-              x = Number(args.x); y = Number(args.y);
-              if (!(x >= 0 && y >= 0 && x <= innerWidth && y <= innerHeight)) throw new Error('(' + x + ', ' + y + ') is outside the page\'s ' + innerWidth + '×' + innerHeight + ' — scroll first');
+          if (verb === 'a.at') {
+            var px, py;
+            if (Array.isArray(args.norm) && args.norm.length === 2) {
+              var pt = normToCss(args.norm);
+              px = pt.x; py = pt.y;
             } else {
-              el = target(args);
-              el.scrollIntoView({ block: verb === 'a.rect' ? 'nearest' : 'center', inline: 'nearest', behavior: 'instant' });
-              if (verb === 'a.focus') { el.focus(); return { ok: true }; }
-              var r = box(el);
-              if (!r.width && !r.height) throw new Error((args.ref || args.selector) + ' has no size — hidden?');
-              if (verb === 'a.rect') return { x: r.left, y: r.top, width: r.width, height: r.height };
-              x = r.left + r.width / 2; y = r.top + r.height / 2;
+              px = Number(args.x); py = Number(args.y);
+              if (!(px >= 0 && py >= 0 && px <= innerWidth && py <= innerHeight)) throw new Error('(' + px + ', ' + py + ') is outside the page\'s ' + innerWidth + '×' + innerHeight + ' — scroll first');
             }
-            var hit = hitAt(x, y), note = null;
-            if (el && hit && hit !== el && !el.contains(hit) && !hit.contains(el)) {
-              note = 'covered by ' + hit.tagName.toLowerCase() + (hit.id ? '#' + hit.id : '') + ' "' + clean(hit.innerText, 40) + '" — clicked there anyway';
-            }
-            var at = el || hit;
-            var sel = selectOf(at);
-            var drag = at ? draggableOf(at) : null;
-            var out = { x: x, y: y, note: note, draggable: !!drag, tag: at ? at.tagName.toLowerCase() : null };
+            var hit = hitAt(px, py);
+            var sel = selectOf(hit);
+            var drag = hit ? draggableOf(hit) : null;
+            var out = { x: px, y: py, note: null, draggable: !!drag, tag: hit ? hit.tagName.toLowerCase() : null };
             if (sel) { out.select = Array.prototype.map.call(sel.options, function (o) { return clean(o.text, 40); }).slice(0, 40); out.selectRef = refOf(sel); }
             return out;
           }
+          if (verb === 'a.point' || verb === 'a.focus' || verb === 'a.rect') {
+            function finishPoint(el) {
+              el.scrollIntoView({ block: verb === 'a.rect' ? 'nearest' : 'center', inline: 'nearest', behavior: 'instant' });
+              if (verb === 'a.focus') { el.focus(); return { ok: true, ref: refOf(el) }; }
+              var r = box(el);
+              if (!r.width && !r.height) throw new Error((args.ref || args.selector || args.match || args.role) + ' has no size — hidden?');
+              if (verb === 'a.rect') return { x: r.left, y: r.top, width: r.width, height: r.height, ref: refOf(el) };
+              var x = r.left + r.width / 2, y = r.top + r.height / 2;
+              var hit = hitAt(x, y), note = null;
+              if (hit && hit !== el && !el.contains(hit) && !hit.contains(el)) {
+                note = 'covered by ' + hit.tagName.toLowerCase() + (hit.id ? '#' + hit.id : '') + ' "' + fastText(hit, 40) + '" — clicked there anyway';
+              }
+              var sel = selectOf(el);
+              var drag = draggableOf(el);
+              var out = { x: x, y: y, ref: refOf(el), note: note, draggable: !!drag, tag: el.tagName.toLowerCase() };
+              if (sel) { out.select = Array.prototype.map.call(sel.options, function (o) { return clean(o.text, 40); }).slice(0, 40); out.selectRef = refOf(sel); }
+              return out;
+            }
+            var t = resolveTarget(args, false, verb);
+            return (t && typeof t.then === 'function') ? t.then(finishPoint) : finishPoint(t);
+          }
           if (verb === 'a.dnd') {
-            // A drag the HTML way, told to the page: dragstart on what is dragged,
-            // dragenter, dragover and drop on what is under the end, dragend.
             var from = hitAt(Number(args.x), Number(args.y)), onto = hitAt(Number(args.toX), Number(args.toY));
             if (!from || !onto) throw new Error('nothing there to drag or drop on');
             var source = draggableOf(from) || from;
@@ -2137,63 +3165,74 @@ enum Agent {
             return { ok: true, dropped: dropped, note: dropped ? null : 'the target did not take the drop (no dragover handler called preventDefault)' };
           }
           if (verb === 'a.fill') {
-            var el = target(args);
-            el.scrollIntoView({ block: 'center', behavior: 'instant' });
-            el.focus();
-            var v = args.value;
-            if (el.tagName === 'SELECT') {
-              var want = [].concat(v).map(String);
-              var found = 0;
-              Array.prototype.forEach.call(el.options, function (o) {
-                var hit = want.indexOf(o.value) >= 0 || want.indexOf(o.text.trim()) >= 0;
-                if (el.multiple) o.selected = hit; else if (hit && !found) el.value = o.value;
-                if (hit) found++;
-              });
-              if (!found) throw new Error('no option ' + v + ' — there are: ' + Array.prototype.map.call(el.options, function (o) { return o.text.trim(); }).slice(0, 30).join(' | '));
-            } else if (el.type === 'checkbox' || el.type === 'radio') {
-              var on = v === true || v === 'true' || v === 'on' || v === 1;
-              if (el.checked !== on) el.click();
-              return { ok: true, checked: el.checked };
-            } else if (el.type === 'file') {
-              throw new Error('a file field: use upload');
-            } else if (el.isContentEditable) {
-              el.textContent = String(v);
-              el.dispatchEvent(new InputEvent('input', { bubbles: true, data: String(v), inputType: 'insertText' }));
-              return { ok: true };
-            } else {
-              var proto = el.tagName === 'TEXTAREA' ? win(el).HTMLTextAreaElement.prototype : win(el).HTMLInputElement.prototype;
-              var d = Object.getOwnPropertyDescriptor(proto, 'value');
-              if (d && d.set) d.set.call(el, String(v)); else el.value = String(v);
-              el.dispatchEvent(new Event('input', { bubbles: true }));
+            function finishFill(el) {
+              el.scrollIntoView({ block: 'center', behavior: 'instant' });
+              el.focus();
+              var v = args.value;
+              if (el.tagName === 'SELECT') {
+                var want = [].concat(v).map(String);
+                var found = 0;
+                Array.prototype.forEach.call(el.options, function (o) {
+                  var hit = want.indexOf(o.value) >= 0 || want.indexOf(o.text.trim()) >= 0;
+                  if (el.multiple) o.selected = hit; else if (hit && !found) el.value = o.value;
+                  if (hit) found++;
+                });
+                if (!found) throw new Error('no option ' + v + ' — there are: ' + Array.prototype.map.call(el.options, function (o) { return o.text.trim(); }).slice(0, 30).join(' | '));
+              } else if (el.type === 'checkbox' || el.type === 'radio') {
+                var on = v === true || v === 'true' || v === 'on' || v === 1;
+                if (el.checked !== on) el.click();
+                return { ok: true, ref: refOf(el), checked: el.checked };
+              } else if (el.type === 'file') {
+                throw new Error('a file field: use a.upload');
+              } else if (el.isContentEditable) {
+                el.textContent = String(v);
+                el.dispatchEvent(new InputEvent('input', { bubbles: true, data: String(v), inputType: 'insertText' }));
+                return { ok: true, ref: refOf(el) };
+              } else {
+                var proto = el.tagName === 'TEXTAREA' ? win(el).HTMLTextAreaElement.prototype : win(el).HTMLInputElement.prototype;
+                var d = Object.getOwnPropertyDescriptor(proto, 'value');
+                if (d && d.set) d.set.call(el, String(v)); else el.value = String(v);
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+              }
+              el.dispatchEvent(new Event('change', { bubbles: true }));
+              return { ok: true, ref: refOf(el) };
             }
-            el.dispatchEvent(new Event('change', { bubbles: true }));
-            return { ok: true };
+            var tf = resolveTarget(args, false, verb);
+            return (tf && typeof tf.then === 'function') ? tf.then(finishFill) : finishFill(tf);
           }
           if (verb === 'a.upload') {
-            // Files into a file field, or dropped on a drop zone, as the page would
-            // get them from the chooser or from a drag.
-            var at = !args.ref && !args.selector && args.x != null && args.y != null;
-            var el = at ? hitAt(Number(args.x), Number(args.y)) : target(args);
-            if (!el) throw new Error('nothing at that point');
-            var input = el.tagName === 'INPUT' && el.type === 'file' ? el : (el.querySelector && el.querySelector('input[type=file]'));
-            var dt = new DataTransfer();
-            (args.files || []).forEach(function (f) {
-              var bin = atob(f.data), bytes = new Uint8Array(bin.length);
-              for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-              dt.items.add(new File([bytes], f.name, { type: f.type || '', lastModified: Date.now() }));
-            });
-            if (!dt.files.length) throw new Error('upload needs files');
-            if (input) {
-              input.files = dt.files;
-              input.dispatchEvent(new Event('input', { bubbles: true }));
-              input.dispatchEvent(new Event('change', { bubbles: true }));
-              return { ok: true, files: input.files.length, into: 'field' };
+            function finishUpload(el, px, py) {
+              if (!el) throw new Error('nothing at that point');
+              var input = el.tagName === 'INPUT' && el.type === 'file' ? el : (el.querySelector && el.querySelector('input[type=file]'));
+              var dt = new DataTransfer();
+              (args.files || []).forEach(function (f) {
+                var bin = atob(f.data), bytes = new Uint8Array(bin.length);
+                for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                dt.items.add(new File([bytes], f.name, { type: f.type || '', lastModified: Date.now() }));
+              });
+              if (!dt.files.length) throw new Error('upload needs files');
+              if (input) {
+                input.files = dt.files;
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+                input.dispatchEvent(new Event('change', { bubbles: true }));
+                return { ok: true, files: input.files.length, into: 'field' };
+              }
+              var r = box(el), cx = px != null ? px : r.left + r.width / 2, cy = py != null ? py : r.top + r.height / 2;
+              ['dragenter', 'dragover', 'drop'].forEach(function (type) {
+                el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, clientX: cx, clientY: cy, dataTransfer: dt }));
+              });
+              return { ok: true, files: dt.files.length, into: 'drop' };
             }
-            var r = box(el), px = at ? Number(args.x) : r.left + r.width / 2, py = at ? Number(args.y) : r.top + r.height / 2;
-            ['dragenter', 'dragover', 'drop'].forEach(function (type) {
-              el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, clientX: px, clientY: py, dataTransfer: dt }));
-            });
-            return { ok: true, files: dt.files.length, into: 'drop' };
+            var hasTarget = args.ref || args.selector || args.match != null || args.role != null;
+            if (!hasTarget && Array.isArray(args.norm) && args.norm.length === 2) {
+              var np = normToCss(args.norm);
+              return finishUpload(hitAt(np.x, np.y), np.x, np.y);
+            }
+            if (!hasTarget && args.x != null && args.y != null) {
+              return finishUpload(hitAt(Number(args.x), Number(args.y)), Number(args.x), Number(args.y));
+            }
+            var tu = resolveTarget(args, true, verb);
+            return (tu && typeof tu.then === 'function') ? tu.then(function (el) { return finishUpload(el, null, null); }) : finishUpload(tu, null, null);
           }
           if (verb === 'a.scroll') {
             var dx = Number(args.dx || 0), dy = Number(args.dy || 0);
@@ -2205,17 +3244,28 @@ enum Agent {
               }
               return null;
             }
-            var at = args.ref || args.selector ? target(args) : (args.x != null && args.y != null ? hitAt(Number(args.x), Number(args.y)) : null);
-            if (at && !dx && !dy) { at.scrollIntoView({ block: 'center', behavior: 'instant' }); return { ok: true, scrolled: 'into view' }; }
-            var s = at ? scroller(at) : null;
-            (s || (at ? win(at) : window)).scrollBy({ left: dx, top: dy, behavior: 'instant' });
-            return s ? { ok: true, scrolled: 'inside ' + s.tagName.toLowerCase(), top: Math.round(s.scrollTop), of: s.scrollHeight - s.clientHeight }
-                     : { ok: true, scrollY: Math.round(scrollY), of: Math.max(0, document.documentElement.scrollHeight - innerHeight) };
+            function finishScroll(at) {
+              if (at && !dx && !dy) { at.scrollIntoView({ block: 'center', behavior: 'instant' }); return { ok: true, scrolled: 'into view' }; }
+              var s = at ? scroller(at) : null;
+              (s || (at ? win(at) : window)).scrollBy({ left: dx, top: dy, behavior: 'instant' });
+              return s ? { ok: true, scrolled: 'inside ' + s.tagName.toLowerCase(), top: Math.round(s.scrollTop), of: s.scrollHeight - s.clientHeight }
+                       : { ok: true, scrollY: Math.round(scrollY), of: Math.max(0, document.documentElement.scrollHeight - innerHeight) };
+            }
+            if (args.ref || args.selector || args.match != null || args.role != null) {
+              var ts = resolveTarget(args, false, verb);
+              return (ts && typeof ts.then === 'function') ? ts.then(finishScroll) : finishScroll(ts);
+            }
+            if (Array.isArray(args.norm) && args.norm.length === 2) {
+              var sp = normToCss(args.norm);
+              return finishScroll(hitAt(sp.x, sp.y));
+            }
+            var at = (args.x != null && args.y != null) ? hitAt(Number(args.x), Number(args.y)) : null;
+            return finishScroll(at);
           }
           throw new Error('unknown verb ' + verb);
         }
 
-        return { v: 1, run: run };
+        return { v: 2, run: run };
       })();
     }
     return window.__claude.run(op, args);
@@ -2244,6 +3294,119 @@ extension Agent {
     static var warmMain: [Tab.ID: WarmFrame] = [:]
     /// Cross-origin subframe `window.__claude` cache state per tab & WebKit frame ID.
     static var warmFar: [Tab.ID: [UInt64: WarmFrame]] = [:]
+
+    // MARK: - Swift-side per-tab `a.read` diff cache
+
+    struct SnapshotKey: Hashable {
+        let tab: Tab.ID
+        let filter: String
+        let viewportOnly: Bool
+        let selector: String
+        let coords: Bool
+    }
+
+    struct SnapshotState {
+        let url: String
+        let header: String
+        let lines: [String]
+    }
+
+    static var snapshots: [SnapshotKey: SnapshotState] = [:]
+
+    static func clearDiffCache(_ tabID: Tab.ID) {
+        snapshots = snapshots.filter { $0.key.tab != tabID }
+    }
+
+    /// Updates the per-tab snapshot cache and, when `diff` is true with a
+    /// matching previous snapshot on the same URL, rewrites `out["page"]` into
+    /// a compact `+/-` delta (or sets `unchanged: true`).
+    static func applyDiff(
+        to out: inout [String: Any],
+        tab: Tab,
+        filter: String,
+        viewportOnly: Bool,
+        selector: String,
+        coords: Bool,
+        diff: Bool
+    ) {
+        guard let fullPage = out["page"] as? String else { return }
+        let allLines = fullPage.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let header = allLines.prefix(2).joined(separator: "\n")
+        let rawBody = allLines.count > 2 ? Array(allLines.dropFirst(2)) : []
+        let body = rawBody.filter { !$0.isEmpty && !$0.hasPrefix("… more than ") }
+        let url = baseURL(tab.built?.url ?? tab.address)
+        let key = SnapshotKey(tab: tab.id, filter: filter, viewportOnly: viewportOnly, selector: selector, coords: coords)
+        let previous = snapshots[key]
+        snapshots[key] = SnapshotState(url: url, header: header, lines: body)
+
+        guard diff else { return }
+        guard let previous, previous.url == url else {
+            out["diff"] = false
+            out["unchanged"] = false
+            return
+        }
+        let prevSet = Set(previous.lines)
+        let currSet = Set(body)
+        let added = body.filter { !prevSet.contains($0) }
+        let removed = previous.lines.filter { !currSet.contains($0) }
+        if added.isEmpty && removed.isEmpty {
+            out["diff"] = true
+            out["unchanged"] = true
+            out["page"] = header + "\n(unchanged)"
+            return
+        }
+        var deltaLines = [header, "(diff: +\(added.count) / -\(removed.count) of \(body.count))"]
+        deltaLines.append(contentsOf: added.map { "+ " + $0 })
+        deltaLines.append(contentsOf: removed.map { "- " + $0 })
+        let deltaText = deltaLines.joined(separator: "\n")
+        if deltaText.count < fullPage.count {
+            out["diff"] = true
+            out["unchanged"] = false
+            out["added"] = added.count
+            out["removed"] = removed.count
+            out["page"] = deltaText
+        } else {
+            out["diff"] = false
+            out["unchanged"] = false
+        }
+    }
+
+    // MARK: - numeric & mark helpers
+
+    static func double(_ value: Any?) -> Double? {
+        if let d = value as? Double { return d }
+        if let i = value as? Int { return Double(i) }
+        if let n = value as? NSNumber { return n.doubleValue }
+        return nil
+    }
+
+    static func doubles(_ value: Any?) -> [Double]? {
+        if let ds = value as? [Double] { return ds }
+        if let ns = value as? [NSNumber] { return ns.map(\.doubleValue) }
+        if let arr = value as? [Any] {
+            let parsed = arr.compactMap { double($0) }
+            return parsed.count == arr.count ? parsed : nil
+        }
+        return nil
+    }
+
+    struct Mark: Sendable {
+        let ref: String
+        let rect: CGRect
+    }
+
+    static func parseMarks(_ raw: Any?) -> [Mark] {
+        guard let list = raw as? [[String: Any]] else { return [] }
+        return list.compactMap { item in
+            guard let ref = item["ref"] as? String,
+                  let x = double(item["x"]),
+                  let y = double(item["y"]),
+                  let w = double(item["w"]),
+                  let h = double(item["h"]),
+                  w >= 1, h >= 1 else { return nil }
+            return Mark(ref: ref, rect: CGRect(x: x, y: y, width: w, height: h))
+        }
+    }
 
     /// URL string stripped of `#fragment` (hash moves preserve `window.__claude`).
     static func baseURL(_ url: URL?) -> String {
@@ -2457,17 +3620,36 @@ extension Agent {
 // MARK: - off-MainActor image & recording encoding
 
 extension Agent {
-    /// Resize, composite onto white, JPEG-encode, and base64-encode a captured
-    /// `CGImage` off `@MainActor` using only CoreGraphics and ImageIO.
-    nonisolated static func encodeJPEG(_ image: CGImage, width: Int, height: Int, quality: Double) -> String? {
+    struct SnapshotResult: Sendable {
+        let path: String?
+        let base64: String?
+        let bytes: Int
+        let format: String
+    }
+
+    /// Resize, composite onto white, optionally draw Set-of-Mark `[rN]` badges,
+    /// encode as JPEG or WebP, and either write directly to `path` or base64-encode
+    /// off `@MainActor` using only CoreGraphics, CoreText, and ImageIO.
+    nonisolated static func encodeSnapshot(
+        _ image: CGImage,
+        width: Int,
+        height: Int,
+        quality: Double,
+        format: String = "jpeg",
+        marks: [Mark] = [],
+        cropOrigin: CGPoint = .zero,
+        density: Double = 1.0,
+        path: String? = nil
+    ) -> SnapshotResult? {
         guard !Task.isCancelled, width > 0, height > 0 else { return nil }
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
         guard let context = CGContext(
             data: nil,
             width: width,
             height: height,
             bitsPerComponent: 8,
             bytesPerRow: 0,
-            space: CGColorSpaceCreateDeviceRGB(),
+            space: colorSpace,
             bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
         ) else { return nil }
         context.interpolationQuality = .high
@@ -2475,15 +3657,150 @@ extension Agent {
         context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
         context.fill(bounds)
         context.draw(image, in: bounds)
-        guard !Task.isCancelled, let rendered = context.makeImage() else { return nil }
-        let data = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(data as CFMutableData, UTType.jpeg.identifier as CFString, 1, nil) else {
-            return nil
+
+        if !marks.isEmpty {
+            drawSetOfMarks(marks, in: context, width: width, height: height, cropOrigin: cropOrigin, density: density)
         }
-        let properties: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
-        CGImageDestinationAddImage(destination, rendered, properties as CFDictionary)
-        guard CGImageDestinationFinalize(destination), !Task.isCancelled else { return nil }
-        return (data as Data).base64EncodedString()
+
+        guard !Task.isCancelled, let rendered = context.makeImage() else { return nil }
+
+        func encode(typeIdentifier: CFString) -> Data? {
+            let data = NSMutableData()
+            guard let destination = CGImageDestinationCreateWithData(data as CFMutableData, typeIdentifier, 1, nil) else {
+                return nil
+            }
+            let properties: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
+            CGImageDestinationAddImage(destination, rendered, properties as CFDictionary)
+            guard CGImageDestinationFinalize(destination) else { return nil }
+            return data as Data
+        }
+
+        var actualFormat = format == "webp" ? "webp" : "jpeg"
+        var encodedData: Data?
+        if actualFormat == "webp" {
+            encodedData = encode(typeIdentifier: UTType.webP.identifier as CFString)
+            if encodedData == nil {
+                actualFormat = "jpeg"
+            }
+        }
+        if encodedData == nil {
+            encodedData = encode(typeIdentifier: UTType.jpeg.identifier as CFString)
+            actualFormat = "jpeg"
+        }
+        guard !Task.isCancelled, let data = encodedData else { return nil }
+
+        if let path, !path.isEmpty {
+            let expanded = (path as NSString).expandingTildeInPath
+            let url = URL(fileURLWithPath: expanded)
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let tmpPath = "\(url.path).tmp-\(UUID().uuidString)"
+            let fd = Darwin.open(tmpPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
+            guard fd >= 0 else { return nil }
+            _ = fchmod(fd, mode_t(0o600))
+            let wroteAll: Bool = data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return raw.count == 0 }
+                var written = 0
+                while written < raw.count {
+                    let n = Darwin.write(fd, base + written, raw.count - written)
+                    if n > 0 {
+                        written += n
+                    } else if n < 0 && errno == EINTR {
+                        continue
+                    } else {
+                        return false
+                    }
+                }
+                return true
+            }
+            let closedOK = Darwin.close(fd) == 0
+            guard wroteAll, closedOK, Darwin.rename(tmpPath, url.path) == 0 else {
+                _ = Darwin.unlink(tmpPath)
+                return nil
+            }
+            return SnapshotResult(path: url.path, base64: nil, bytes: data.count, format: actualFormat)
+        }
+        return SnapshotResult(path: nil, base64: data.base64EncodedString(), bytes: data.count, format: actualFormat)
+    }
+
+    /// Draws compact high-contrast Set-of-Mark bounding boxes and `[rN]` pill
+    /// labels directly onto `context` (bottom-left CG origin) off `@MainActor`.
+    nonisolated private static func drawSetOfMarks(
+        _ marks: [Mark],
+        in context: CGContext,
+        width: Int,
+        height: Int,
+        cropOrigin: CGPoint,
+        density: Double
+    ) {
+        let palette: [CGColor] = [
+            CGColor(red: 0.92, green: 0.34, blue: 0.08, alpha: 0.92),
+            CGColor(red: 0.10, green: 0.50, blue: 0.92, alpha: 0.92),
+            CGColor(red: 0.12, green: 0.64, blue: 0.32, alpha: 0.92),
+            CGColor(red: 0.66, green: 0.22, blue: 0.84, alpha: 0.92),
+            CGColor(red: 0.86, green: 0.16, blue: 0.36, alpha: 0.92),
+        ]
+        let labelWhite = CGColor(gray: 1, alpha: 1)
+        let fontSize: CGFloat = max(9, min(12, CGFloat(11.0 * max(0.75, min(1.0, density)))))
+        let font = CTFontCreateUIFontForLanguage(.emphasizedSystem, fontSize, nil)
+            ?? CTFontCreateWithName("HelveticaNeue-Bold" as CFString, fontSize, nil)
+        let attrs: [CFString: Any] = [
+            kCTFontAttributeName: font,
+            kCTForegroundColorAttributeName: labelWhite,
+        ]
+        var placedBadges: [CGRect] = []
+        let imgW = CGFloat(width), imgH = CGFloat(height)
+        let scale = CGFloat(density)
+
+        for (index, mark) in marks.prefix(160).enumerated() {
+            if Task.isCancelled { return }
+            let bx = (mark.rect.minX - cropOrigin.x) * scale
+            let bw = mark.rect.width * scale
+            let bh = mark.rect.height * scale
+            let by = imgH - (mark.rect.maxY - cropOrigin.y) * scale
+            let box = CGRect(x: bx, y: by, width: bw, height: bh)
+            guard box.maxX > 0, box.maxY > 0, box.minX < imgW, box.minY < imgH else { continue }
+
+            let color = palette[index % palette.count]
+            context.setStrokeColor(color)
+            context.setLineWidth(max(1.0, min(1.8, 1.5 * scale)))
+            context.stroke(box.intersection(CGRect(x: 0, y: 0, width: imgW, height: imgH)))
+
+            let text = "[\(mark.ref)]"
+            guard let attrStr = CFAttributedStringCreate(kCFAllocatorDefault, text as CFString, attrs as CFDictionary) else { continue }
+            let ctLine = CTLineCreateWithAttributedString(attrStr)
+            var ascent: CGFloat = 0, descent: CGFloat = 0, leading: CGFloat = 0
+            let tw = CGFloat(CTLineGetTypographicBounds(ctLine, &ascent, &descent, &leading))
+            let th = ceil(ascent + descent)
+            let padX: CGFloat = 3, padY: CGFloat = 1.5
+            let pillW = ceil(tw) + padX * 2
+            let pillH = th + padY * 2
+            var px = max(1, min(imgW - pillW - 1, box.minX))
+            var py = max(1, min(imgH - pillH - 1, box.maxY - pillH))
+            var badge = CGRect(x: px, y: py, width: pillW, height: pillH)
+            // Nudge badge slightly right/down if colliding with an already placed badge.
+            for _ in 0..<4 where placedBadges.contains(where: { $0.intersects(badge) }) {
+                px = min(imgW - pillW - 1, px + pillW + 2)
+                if px + pillW >= imgW - 1 {
+                    px = max(1, min(imgW - pillW - 1, box.minX))
+                    py = max(1, py - pillH - 2)
+                }
+                badge = CGRect(x: px, y: py, width: pillW, height: pillH)
+            }
+            placedBadges.append(badge)
+            context.setFillColor(color)
+            context.addPath(CGPath(roundedRect: badge, cornerWidth: 3, cornerHeight: 3, transform: nil))
+            context.fillPath()
+            context.saveGState()
+            context.textMatrix = .identity
+            context.textPosition = CGPoint(x: badge.minX + padX, y: badge.minY + padY + descent)
+            CTLineDraw(ctLine, context)
+            context.restoreGState()
+        }
+    }
+
+    /// Compatibility wrapper for callers expecting a base64 JPEG string.
+    nonisolated static func encodeJPEG(_ image: CGImage, width: Int, height: Int, quality: Double) -> String? {
+        encodeSnapshot(image, width: width, height: height, quality: quality, format: "jpeg")?.base64
     }
 
     struct GIFFailure: LocalizedError, Sendable {

@@ -1,27 +1,26 @@
 """Shared stdlib-only client library for Search's bench.sock Unix IPC.
 
-Used by both `mcp/search_mcp.py` (MCP server) and `mcp/search_cli.py` (fast CLI),
-and importable directly by Python automation scripts.
+Used by `mcp/search_mcp.py` (MCP server — full & Gemini profiles) and
+`mcp/search_cli.py` (`sweb` CLI), and importable directly by Python automation
+scripts ("Code Mode").
 
-Zero external dependencies; Python 3.9+ compatible.
+Zero external dependencies; Python 3.9+ compatible; lazy-imports heavy stdlib
+modules (`concurrent.futures`, `difflib`, `mimetypes`, `subprocess`, `tempfile`,
+`base64`) to minimize CLI cold-start latency.
 """
 
 from __future__ import annotations
 
-import base64
-from concurrent.futures import ThreadPoolExecutor
-import difflib
+import errno
 import json
 import math
-import mimetypes
 import os
 import re
+import select
 import socket
-import subprocess
-import tempfile
 import threading
 import time
-from typing import Any, Callable, Dict, Iterable, List, Optional, Pattern, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Pattern, Sequence, Tuple, Union
 
 __all__ = [
     # Exceptions
@@ -37,26 +36,31 @@ __all__ = [
     "MAX_SLEEP_SECONDS",
     "MAX_PARALLEL_WORKERS",
     "SCROLL_TICK_PX",
+    "DEFAULT_SPILL_THRESHOLD",
     "ALL_BATCH_VERBS",
     "VERB_ALIASES",
     "MUTATING_VERBS",
     "SETTLE_VERBS",
+    "OBSERVE_MODES",
     # Transport & socket resolution
     "normalize_world",
     "resolve_socket",
     "connect",
     "ask_socket",
+    "abort_request",
     # Shared helpers
     "normalize_step",
     "compile_regex_safe",
     "filter_viewport_lines",
     "truncate_text",
+    "spill_output",
     "parse_read_page",
     "format_read_elements",
     "format_tab_line",
     "format_console_messages",
     "format_network_requests",
     "format_answer",
+    "format_observation",
     "encode_upload_files",
     "SnapshotCache",
     # High-level client
@@ -73,9 +77,12 @@ MAX_SLEEP_SECONDS = 30.0
 MAX_PARALLEL_WORKERS = 12
 SCROLL_TICK_PX = 100.0
 MOBILE_VIEWPORT = (390.0, 844.0)
+DEFAULT_SPILL_THRESHOLD = 24_000
+
+_OFFSCREEN_FOOTER_RE = re.compile(r"^\(\d+ offscreen elements omitted\)$")
 
 # Verbs accepted by normalize_step() and execute_batch().
-# Matches every a.* verb in Sources/Search/Agent.swift plus local `sleep`.
+# Matches every a.* verb in Sources/Search/Agent.swift (including v2 capture & sleep).
 ALL_BATCH_VERBS = frozenset({
     "open",
     "close",
@@ -96,6 +103,7 @@ ALL_BATCH_VERBS = frozenset({
     "focus",
     "drag",
     "shot",
+    "capture",
     "console",
     "network",
     "resize",
@@ -107,8 +115,13 @@ ALL_BATCH_VERBS = frozenset({
 
 VERB_ALIASES: Dict[str, str] = {
     "goto": "navigate",
+    "nav": "navigate",
     "eval": "js",
     "screenshot": "shot",
+    "som": "capture",
+    "snap": "read",
+    "diff": "read",
+    "reader": "text",
     "scroll_to": "scroll",
     "left_click": "click",
     "double_click": "click",
@@ -145,8 +158,29 @@ MUTATING_VERBS = frozenset({
 # Interactive verbs supporting optional `settle: bool` (Agent.swift settled() skip).
 SETTLE_VERBS = frozenset({"click", "type", "key", "drag"})
 
+# Verbs supporting semantic targeting (`match`, `role`, `nth`, `exact`, `waitMs`).
+SEMANTIC_VERBS = frozenset({"click", "fill", "type", "hover", "focus", "scroll", "upload", "shot"})
+
+# Verbs supporting normalized 0..1000 coordinates (`norm` / `toNorm`).
+NORM_VERBS = frozenset({"click", "hover", "drag", "scroll", "type"})
+
+# Verbs supporting fused `observe` snapshots.
+OBSERVE_VERBS = frozenset({"click", "fill", "type", "key", "navigate", "scroll"})
+
+OBSERVE_MODES = frozenset({
+    "none",
+    "diff",
+    "viewport",
+    "all",
+    "text",
+    "reader",
+    "audit",
+    "shot",
+    "capture",
+})
+
 _NATIVE_VERB_MAP: Dict[str, str] = {
-    v: f"a.{v}" for v in ALL_BATCH_VERBS if v != "sleep"
+    v: f"a.{v}" for v in ALL_BATCH_VERBS
 }
 
 
@@ -163,6 +197,177 @@ class SearchTimeout(Refused):
 
 class SocketUnavailable(Refused):
     """Search's bench.sock is unavailable or connection failed."""
+
+
+# MARK: - Active Request Cancellation Registry & Keepalive Pool
+
+
+class _ActiveSockets:
+    """Thread-safe registry of in-flight bench.sock sockets keyed by cancel/req id."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._by_key: Dict[str, socket.socket] = {}
+        self._aborted: set = set()
+
+    def register(self, key: str, sock: socket.socket) -> bool:
+        """Register `sock` under `key`. Returns False if `key` was already aborted."""
+        with self._lock:
+            if key in self._aborted:
+                return False
+            self._by_key[key] = sock
+            return True
+
+    def unregister(self, key: str, sock: socket.socket) -> None:
+        with self._lock:
+            if self._by_key.get(key) is sock:
+                self._by_key.pop(key, None)
+
+    def clear_aborted(self, key: str) -> None:
+        with self._lock:
+            self._aborted.discard(key)
+
+    def is_aborted(self, key: str) -> bool:
+        with self._lock:
+            return key in self._aborted
+
+    def abort(self, key: str) -> bool:
+        """Immediately wake & abort the in-flight socket for `key` via SHUT_RDWR.
+
+        Important (macOS/Darwin): NEVER call `sock.close()` from another thread
+        while the owning thread is blocked in `poll()` inside `sock.recv()` — on
+        XNU that races with `poll()` and can hang until the socket timeout expires.
+        `shutdown(SHUT_RDWR)` reliably wakes `recv()` immediately; the owning
+        thread's `finally:` block closes the fd.
+        """
+        with self._lock:
+            self._aborted.add(key)
+            sock = self._by_key.pop(key, None)
+        if sock is None:
+            return False
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        return True
+
+    def abort_all(self) -> int:
+        """Abort every currently registered in-flight socket (for fast shutdown)."""
+        with self._lock:
+            items = list(self._by_key.items())
+            self._by_key.clear()
+            for k, _ in items:
+                self._aborted.add(k)
+        for _, sock in items:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        return len(items)
+
+
+_ACTIVE_SOCKETS = _ActiveSockets()
+_REQ_SEQ_LOCK = threading.Lock()
+_REQ_SEQ = 0
+
+
+def _next_req_id() -> str:
+    global _REQ_SEQ
+    with _REQ_SEQ_LOCK:
+        _REQ_SEQ += 1
+        return f"r{_REQ_SEQ:x}"
+
+
+def abort_request(cancel_key: str) -> bool:
+    """Abort an in-flight `ask_socket` / `SearchClient` call by closing its Unix socket."""
+    return _ACTIVE_SOCKETS.abort(str(cancel_key))
+
+
+def _socket_peer_closed(sock: socket.socket) -> bool:
+    """Non-blocking probe: returns True if the peer already sent EOF or socket errored."""
+    try:
+        r, _, _ = select.select([sock], [], [], 0.0)
+        if not r:
+            return False
+        peek = sock.recv(1, socket.MSG_PEEK | getattr(socket, "MSG_DONTWAIT", 0))
+        return len(peek) == 0
+    except OSError as exc:
+        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+            return False
+        return True
+
+
+class _SocketPool:
+    """Thread-safe bounded pool of keepalive AF_UNIX connections keyed by socket path."""
+
+    def __init__(self, max_size: int = 8, max_idle_s: float = 30.0) -> None:
+        self._lock = threading.Lock()
+        self._max_size = max_size
+        self._max_idle_s = max_idle_s
+        self._idle: Dict[str, List[Tuple[socket.socket, float]]] = {}
+
+    def acquire(self, socket_path: str, timeout: float) -> Optional[socket.socket]:
+        now = time.monotonic()
+        stale: List[socket.socket] = []
+        chosen: Optional[socket.socket] = None
+        with self._lock:
+            bucket = self._idle.get(socket_path)
+            while bucket:
+                sock, ts = bucket.pop()
+                if (now - ts) > self._max_idle_s:
+                    stale.append(sock)
+                    continue
+                if _socket_peer_closed(sock):
+                    stale.append(sock)
+                    continue
+                chosen = sock
+                break
+            if bucket is not None and not bucket:
+                self._idle.pop(socket_path, None)
+        for s in stale:
+            try:
+                s.close()
+            except OSError:
+                pass
+        if chosen is not None:
+            try:
+                chosen.settimeout(timeout)
+            except OSError:
+                try:
+                    chosen.close()
+                except OSError:
+                    pass
+                return None
+        return chosen
+
+    def release(self, socket_path: str, sock: socket.socket) -> None:
+        if _socket_peer_closed(sock):
+            try:
+                sock.close()
+            except OSError:
+                pass
+            return
+        evicted: Optional[socket.socket] = None
+        with self._lock:
+            bucket = self._idle.setdefault(socket_path, [])
+            if len(bucket) >= self._max_size:
+                evicted, _ = bucket.pop(0)
+            bucket.append((sock, time.monotonic()))
+        if evicted is not None:
+            try:
+                evicted.close()
+            except OSError:
+                pass
+
+    def close_all(self) -> None:
+        with self._lock:
+            all_socks = [s for bucket in self._idle.values() for s, _ in bucket]
+            self._idle.clear()
+        for s in all_socks:
+            try:
+                s.close()
+            except OSError:
+                pass
 
 
 # MARK: - Transport & Socket Resolution
@@ -186,15 +391,14 @@ def resolve_socket(world: Optional[str] = None, socket_path: Optional[str] = Non
 
     Priority:
       1. Explicit `socket_path`
-      2. `SEARCH_SOCKET` env var
+      2. `SEARCH_SOCKET` or `SEARCH_BENCH_SOCK` env var
       3. Explicit `world` > `SEARCH_WORLD` env > `SEARCH_PROBE` env
          -> `~/Library/Application Support/Search (<world>)/bench.sock`
-         (matching Sources/Search/Store.swift and ./bench)
       4. Default: `~/Library/Application Support/Search/bench.sock`
     """
     if socket_path:
         return os.path.expanduser(socket_path)
-    env_sock = os.environ.get("SEARCH_SOCKET", "").strip()
+    env_sock = os.environ.get("SEARCH_SOCKET", "").strip() or os.environ.get("SEARCH_BENCH_SOCK", "").strip()
     if env_sock:
         return os.path.expanduser(env_sock)
 
@@ -217,7 +421,7 @@ def resolve_socket(world: Optional[str] = None, socket_path: Optional[str] = Non
 def _is_default_socket(socket_path: str, world: Optional[str]) -> bool:
     if world is not None and str(world).strip():
         return False
-    if os.environ.get("SEARCH_SOCKET", "").strip():
+    if os.environ.get("SEARCH_SOCKET", "").strip() or os.environ.get("SEARCH_BENCH_SOCK", "").strip():
         return False
     if os.environ.get("SEARCH_WORLD", "").strip():
         return False
@@ -237,17 +441,27 @@ def _try_connect_once(socket_path: str, timeout: float) -> socket.socket:
         raise
 
 
-def _search_process_running() -> bool:
+def _search_process_running() -> Optional[bool]:
+    """Return True if Search is running, False if confirmed absent, None if sandbox blocks pgrep."""
+    import subprocess
+
     try:
-        return subprocess.run(
+        proc = subprocess.run(
             ["pgrep", "-x", "Search"],
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
             timeout=2.0,
             check=False,
-        ).returncode == 0
-    except Exception:
+        )
+        if proc.returncode == 0:
+            return True
+        err = (proc.stderr or "").lower()
+        if "sysmon" in err or "not permitted" in err or "cannot get process list" in err:
+            return None
         return False
+    except Exception:
+        return None
 
 
 def connect(
@@ -260,8 +474,8 @@ def connect(
 
     Fast path: single direct AF_UNIX connect (~0.01 ms on macOS).
     Auto-launch only runs when `auto_launch=True` AND targeting the default
-    installed browser socket (never for custom sockets or test worlds).
-    Uses exponential connect-probe backoff (15 ms -> 200 ms, capped at 10 s).
+    installed browser socket (never for custom sockets, test worlds, or when
+    sandboxed process inspection is blocked).
     """
     path = os.path.expanduser(socket_path)
     try:
@@ -274,13 +488,23 @@ def connect(
         if not auto_launch or not _is_default_socket(path, world):
             raise SocketUnavailable(
                 "Search isn't listening. Open Search and turn on Settings › General › "
-                "“Let Claude use Search”."
+                "“Let AI agents use Search” (or “Let Claude use Search”)."
             ) from first_err
-        if _search_process_running():
+        running = _search_process_running()
+        if running is True:
             raise SocketUnavailable(
                 "Search is running but isn't listening. Turn on Settings › General › "
-                "“Let Claude use Search”."
+                "“Let AI agents use Search” (or “Let Claude use Search”)."
             ) from first_err
+        if running is None:
+            # Sandboxed environment blocked `pgrep`; fail fast instead of stalling 10s.
+            raise SocketUnavailable(
+                "Search isn't listening (and process check is sandboxed). Open Search and turn on "
+                "Settings › General › “Let AI agents use Search”."
+            ) from first_err
+
+        import subprocess
+
         try:
             subprocess.run(
                 ["open", "-g", "-b", "com.officecommun.search"],
@@ -311,7 +535,7 @@ def connect(
 
         raise SocketUnavailable(
             "Search isn't listening. Open Search and turn on Settings › General › "
-            "“Let Claude use Search”."
+            "“Let AI agents use Search” (or “Let Claude use Search”)."
         ) from first_err
     except OSError as exc:
         raise SocketUnavailable(f"Search socket error ({path}): {exc}") from exc
@@ -325,41 +549,107 @@ def ask_socket(
     world: Optional[str] = None,
     check_ok: bool = False,
     from_tag: Optional[str] = None,
+    *,
+    keepalive: bool = False,
+    req_id: Optional[str] = None,
+    pool: Optional[_SocketPool] = None,
+    cancel_key: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Send one NDJSON command and return the decoded JSON reply dict.
 
-    Reads 64 KB chunks into a bytearray and breaks immediately on `\\n`
-    without waiting for socket EOF.
+    Supports optional persistent keepalive pooling (`keepalive=True` + `pool`)
+    with automatic transparent fallback to a fresh socket if a reused connection
+    was closed by a one-shot server, `req_id` correlation, and immediate socket
+    abort via `abort_request(cancel_key)`.
     """
     payload_obj = dict(cmd)
     if from_tag:
         payload_obj.setdefault("from", from_tag)
+    use_keepalive = bool(keepalive and pool is not None)
+    auto_req_id = False
+    eff_req_id = req_id
+    if use_keepalive:
+        payload_obj.setdefault("keepalive", True)
+        if eff_req_id is None and "req_id" not in payload_obj:
+            eff_req_id = _next_req_id()
+            auto_req_id = True
+    if eff_req_id is not None:
+        payload_obj.setdefault("req_id", str(eff_req_id))
     wire = (json.dumps(payload_obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
 
-    sock = connect(socket_path, timeout=timeout, auto_launch=auto_launch, world=world)
-    buf = bytearray()
-    nl_pos = -1
-    try:
-        sock.sendall(wire)
-        while True:
-            chunk = sock.recv(65536)
-            if not chunk:
-                break
-            search_from = len(buf)
-            buf.extend(chunk)
-            nl_pos = buf.find(b"\n", search_from)
-            if nl_pos != -1:
-                break
-    except (socket.timeout, TimeoutError) as exc:
-        raise SearchTimeout(f"Search didn't answer within {timeout:g}s") from exc
-    except OSError as exc:
-        raise SocketUnavailable(f"Search didn't answer ({exc})") from exc
-    finally:
-        sock.close()
+    exp_path = os.path.expanduser(socket_path)
+    attempt = 0
+    while True:
+        attempt += 1
+        reused = False
+        sock: Optional[socket.socket] = None
+        if use_keepalive and pool is not None and attempt == 1:
+            sock = pool.acquire(exp_path, timeout)
+            if sock is not None:
+                reused = True
+        if sock is None:
+            sock = connect(exp_path, timeout=timeout, auto_launch=auto_launch, world=world)
 
-    raw_line = bytes(buf[:nl_pos] if nl_pos != -1 else buf)
-    if not raw_line.strip():
-        raise SocketUnavailable("Search closed connection without answering")
+        if cancel_key is not None:
+            if not _ACTIVE_SOCKETS.register(cancel_key, sock):
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                raise Refused("request cancelled")
+
+        buf = bytearray()
+        nl_pos = -1
+        keep_open_for_pool = False
+        try:
+            sock.sendall(wire)
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                search_from = len(buf)
+                buf.extend(chunk)
+                nl_pos = buf.find(b"\n", search_from)
+                if nl_pos != -1:
+                    break
+            if (
+                nl_pos != -1
+                and nl_pos == len(buf) - 1
+                and use_keepalive
+                and (cancel_key is None or not _ACTIVE_SOCKETS.is_aborted(cancel_key))
+            ):
+                keep_open_for_pool = True
+        except (socket.timeout, TimeoutError) as exc:
+            if cancel_key is not None and _ACTIVE_SOCKETS.is_aborted(cancel_key):
+                raise Refused("request cancelled") from exc
+            raise SearchTimeout(f"Search didn't answer within {timeout:g}s") from exc
+        except OSError as exc:
+            if cancel_key is not None and _ACTIVE_SOCKETS.is_aborted(cancel_key):
+                raise Refused("request cancelled") from exc
+            if reused and attempt == 1:
+                continue
+            raise SocketUnavailable(f"Search didn't answer ({exc})") from exc
+        finally:
+            if cancel_key is not None:
+                _ACTIVE_SOCKETS.unregister(cancel_key, sock)
+            if keep_open_for_pool and pool is not None:
+                pool.release(exp_path, sock)
+            else:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+        raw_line = bytes(buf[:nl_pos] if nl_pos != -1 else buf)
+        if not raw_line.strip():
+            if cancel_key is not None and _ACTIVE_SOCKETS.is_aborted(cancel_key):
+                raise Refused("request cancelled")
+            if reused and attempt == 1:
+                # Reused keepalive socket hit peer close before replying; transparently reconnect once.
+                continue
+            raise SocketUnavailable("Search closed connection without answering")
+        break
+
     try:
         decoded = json.loads(raw_line.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -367,6 +657,11 @@ def ask_socket(
     if not isinstance(decoded, dict):
         raise Refused("Search returned non-object JSON reply")
     answer = decoded
+    if eff_req_id is not None and "req_id" in answer:
+        if str(answer["req_id"]) != str(eff_req_id):
+            raise Refused(f"Search returned mismatched req_id (expected {eff_req_id}, got {answer['req_id']})")
+        if auto_req_id:
+            answer.pop("req_id", None)
 
     if check_ok and ("error" in answer or answer.get("ok") is False):
         raise Refused(str(answer.get("error") or "command failed"))
@@ -393,6 +688,9 @@ def encode_upload_files(
     max_bytes: int = MAX_UPLOAD_BYTES,
 ) -> List[Dict[str, str]]:
     """Read local file paths and base64-encode them for `a.upload`."""
+    import base64
+    import mimetypes
+
     if not paths:
         raise Refused("upload requires at least one file path")
     files: List[Dict[str, str]] = []
@@ -430,6 +728,7 @@ def _parse_finite_float(
     label: str,
     *,
     min_value: Optional[float] = None,
+    max_value: Optional[float] = None,
 ) -> float:
     """Validate a finite numeric float, rejecting bool, NaN, and +/-Inf."""
     if isinstance(value, bool):
@@ -442,11 +741,51 @@ def _parse_finite_float(
         raise Refused(f"{label} must be a finite number")
     if min_value is not None and num < min_value:
         raise Refused(f"{label} must be >= {min_value:g}")
+    if max_value is not None and num > max_value:
+        raise Refused(f"{label} must be <= {max_value:g}")
     return num
+
+
+def _parse_xy(value: Any, label: str) -> Tuple[float, float]:
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        raise Refused(f"{label} must be a 2-element [x, y] list")
+    return _parse_finite_float(value[0], f"{label}[0]"), _parse_finite_float(value[1], f"{label}[1]")
+
+
+def _parse_norm_xy(value: Any, label: str) -> List[float]:
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        raise Refused(f"{label} must be a 2-element [nx, ny] list in 0..1000")
+    nx = _parse_finite_float(value[0], f"{label}[0]", min_value=0.0, max_value=1000.0)
+    ny = _parse_finite_float(value[1], f"{label}[1]", min_value=0.0, max_value=1000.0)
+    return [nx, ny]
+
+
+def _parse_norm_region(value: Any, label: str) -> List[float]:
+    if not isinstance(value, (list, tuple)) or len(value) != 4:
+        raise Refused(f"{label} must be [x0, y0, x1, y1] in 0..1000")
+    return [
+        _parse_finite_float(v, f"{label}[{i}]", min_value=0.0, max_value=1000.0)
+        for i, v in enumerate(value)
+    ]
+
+
+def _parse_observe(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise Refused("observe must be a string")
+    mode = value.strip().lower()
+    if not mode:
+        return None
+    if mode not in OBSERVE_MODES:
+        raise Refused(f"invalid observe mode “{value}” (expected {'|'.join(sorted(OBSERVE_MODES))})")
+    return mode
 
 
 def _write_private_bytes(path: str, data: bytes) -> str:
     """Atomically write bytes to `path` at mode 0o600 (never world-readable)."""
+    import tempfile
+
     out_path = os.path.abspath(os.path.expanduser(path))
     parent = os.path.dirname(out_path) or "."
     os.makedirs(parent, exist_ok=True)
@@ -465,43 +804,80 @@ def _write_private_bytes(path: str, data: bytes) -> str:
     return out_path
 
 
-def _parse_xy(value: Any, label: str) -> Tuple[float, float]:
-    if not isinstance(value, (list, tuple)) or len(value) != 2:
-        raise Refused(f"{label} must be a 2-element [x, y] list")
-    return _parse_finite_float(value[0], f"{label}[0]"), _parse_finite_float(value[1], f"{label}[1]")
+def spill_output(
+    text: str,
+    threshold: int = DEFAULT_SPILL_THRESHOLD,
+    *,
+    prefix: str = "gweb-out-",
+) -> Tuple[str, Optional[str]]:
+    """Spill oversized text to `/tmp/<prefix><pid>-<ts>.txt` (0600) and return preview."""
+    if threshold <= 0 or len(text) <= threshold:
+        return text, None
+
+    ts = int(time.time() * 1000)
+    pid = os.getpid()
+    path: Optional[str] = None
+    for attempt in range(100):
+        suffix = "" if attempt == 0 else f"-{attempt}"
+        candidate = f"/tmp/{prefix}{pid}-{ts}{suffix}.txt"
+        try:
+            fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            continue
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        path = candidate
+        break
+
+    if path is None:
+        return text, None
+
+    lines = text.splitlines()
+    total_chars = len(text)
+    total_lines = len(lines)
+    head_budget = min(1200, max(120, threshold // 4))
+    tail_budget = min(600, max(80, threshold // 8))
+
+    head_preview = text[:head_budget].rstrip()
+    tail_preview = text[-tail_budget:].lstrip() if total_chars > head_budget + tail_budget else ""
+    omitted = max(0, total_chars - len(head_preview) - len(tail_preview))
+
+    parts = [
+        f"[output spilled to {path} — {total_chars} chars, {total_lines} lines (threshold {threshold})]",
+        "--- head ---",
+        head_preview,
+    ]
+    if tail_preview:
+        parts.extend([
+            f"--- ... {omitted} chars omitted (read or grep {path}) ... ---",
+            "--- tail ---",
+            tail_preview,
+        ])
+    return "\n".join(parts), path
 
 
 def normalize_step(step: Dict[str, Any]) -> Dict[str, Any]:
-    """Validate and translate a batch/CLI step into a normalized wire/local step.
+    """Validate and translate a batch/CLI step into a normalized wire step.
 
     Returns a dict with:
-      - `"_verb"`: canonical verb name (e.g. `"click"`, `"sleep"`, `"read"`)
-      - `"do"`: `"a.<verb>"` for native Search commands, or `"sleep"` for local delay
-      - `"_meta"`: optional client-side post-processing options (e.g. `diff`,
-        `viewport_only`, `pattern`, `only_errors`, `failed_only`, `limit`, `path`,
-        `max_chars`) stripped from the wire dict before sending to `bench.sock`.
-
-    Wire translations match `Sources/Search/Agent.swift` and `mcp/search_mcp.py`:
-      - `goto` -> `navigate`, `eval` -> `js`, `screenshot` -> `shot`,
-        `left_click`/`double_click`/`triple_click`/`right_click` -> `click` (+ `button`),
-        `left_click_drag` -> `drag`, `scroll_to` -> `scroll`
-      - `coordinate` -> `x`, `y`
-      - `to_coordinate` -> `toX`, `toY`
-      - `to_ref` -> `toRef`
-      - `modifiers` -> `mods`
-      - `scroll_direction`/`direction` + `scroll_amount`/`amount` -> `dx`, `dy` (* 100 px)
-      - `key`: accepts `keys`, `text`, or `key` -> wire field `"keys"` (per Agent.swift:552)
-      - `sleep` or `wait` with only `seconds`/`duration` (no `selector`/`text`/`idle`/`load`)
-        -> local `"sleep"` step
+      - `"_verb"`: canonical verb name (e.g. `"click"`, `"sleep"`, `"read"`, `"capture"`)
+      - `"do"`: `"a.<verb>"` for every native Search command (including `"a.sleep"`)
+      - `"_meta"`: optional client-side post-processing options stripped before sending.
     """
     if not isinstance(step, dict):
         raise Refused("batch step must be an object")
     s = dict(step)
     raw_verb = s.pop("do", None)
     if raw_verb is None:
+        raw_verb = s.pop("cmd", None)
+    if raw_verb is None:
         raw_verb = s.pop("action", None)
     if not isinstance(raw_verb, str) or not raw_verb.strip():
-        raise Refused("batch step requires 'do' (or 'action')")
+        raise Refused("batch step requires 'do' (or 'cmd'/'action')")
 
     raw_verb = raw_verb.strip()
     if raw_verb.startswith("a."):
@@ -522,6 +898,20 @@ def normalize_step(step: Dict[str, Any]) -> Dict[str, Any]:
         s.pop("tabId", None)
 
     meta: Dict[str, Any] = {}
+
+    # Alias pre-population
+    if raw_verb == "reader":
+        s.setdefault("mode", "reader")
+    elif raw_verb == "diff":
+        s.setdefault("diff", True)
+
+    # Optional step flag
+    if "optional" in s:
+        opt_val = _parse_optional_bool(s["optional"], "optional")
+        if opt_val:
+            s["optional"] = True
+        else:
+            s.pop("optional", None)
 
     # Shared coordinate & target translations
     if "coordinate" in s and s["coordinate"] is not None:
@@ -547,6 +937,57 @@ def normalize_step(step: Dict[str, Any]) -> Dict[str, Any]:
     if click_button and "button" not in s:
         s["button"] = click_button
 
+    # Normalized 0..1000 coordinates
+    if "norm" in s and s["norm"] is not None:
+        if verb not in NORM_VERBS:
+            raise Refused(f"{verb} step does not support 'norm'")
+        s["norm"] = _parse_norm_xy(s["norm"], "norm")
+    else:
+        s.pop("norm", None)
+
+    if "to_norm" in s:
+        tn = s.pop("to_norm")
+        if tn is not None and "toNorm" not in s:
+            s["toNorm"] = tn
+    if "toNorm" in s and s["toNorm"] is not None:
+        if verb != "drag":
+            raise Refused(f"{verb} step does not support 'toNorm'")
+        s["toNorm"] = _parse_norm_xy(s["toNorm"], "toNorm")
+    else:
+        s.pop("toNorm", None)
+
+    # Semantic targeting fields (`match`, `role`, `nth`, `exact`, `waitMs`)
+    if "wait_ms" in s:
+        wm = s.pop("wait_ms")
+        if wm is not None and "waitMs" not in s:
+            s["waitMs"] = wm
+    if "waitMs" in s and s["waitMs"] is not None:
+        s["waitMs"] = int(_parse_finite_float(s["waitMs"], "waitMs", min_value=0.0))
+    else:
+        s.pop("waitMs", None)
+    if "nth" in s and s["nth"] is not None:
+        if isinstance(s["nth"], bool):
+            raise Refused("nth must be an integer")
+        s["nth"] = int(s["nth"])
+    else:
+        s.pop("nth", None)
+    if "exact" in s:
+        ex = _parse_optional_bool(s["exact"], "exact")
+        if ex is None:
+            s.pop("exact", None)
+        else:
+            s["exact"] = ex
+
+    # Observe fusion
+    if "observe" in s:
+        obs = _parse_observe(s["observe"])
+        if obs is None:
+            s.pop("observe", None)
+        elif verb not in OBSERVE_VERBS:
+            raise Refused(f"{verb} step does not support 'observe'")
+        else:
+            s["observe"] = obs
+
     if "settle" in s:
         settle_val = _parse_optional_bool(s["settle"], "settle")
         if settle_val is None:
@@ -556,24 +997,30 @@ def normalize_step(step: Dict[str, Any]) -> Dict[str, Any]:
         else:
             s["settle"] = settle_val
 
-    # Distinguish local sleep from a.wait
+    # Distinguish sleep from a.wait
     if verb == "sleep":
         dur = s.pop("seconds", s.pop("duration", None))
         if dur is None:
             dur = 1.0
         secs = _parse_finite_float(dur, "sleep seconds", min_value=0.0)
-        return {"do": "sleep", "_verb": "sleep", "seconds": min(MAX_SLEEP_SECONDS, secs), "_meta": meta}
+        return {"do": "a.sleep", "_verb": "sleep", "seconds": min(MAX_SLEEP_SECONDS, secs), "_meta": meta}
 
     if verb == "wait":
-        has_condition = any(s.get(k) for k in ("selector", "text", "idle", "load"))
+        has_condition = any(s.get(k) for k in ("selector", "text", "idle", "load", "gone", "url"))
         has_duration = ("duration" in s and s["duration"] is not None) or (
             "seconds" in s and s["seconds"] is not None
         )
         if not has_condition and has_duration:
             dur = s.pop("duration", s.pop("seconds", 1.0))
             secs = _parse_finite_float(dur, "wait seconds", min_value=0.0)
-            return {"do": "sleep", "_verb": "sleep", "seconds": min(MAX_SLEEP_SECONDS, secs), "_meta": meta}
+            return {"do": "a.sleep", "_verb": "sleep", "seconds": min(MAX_SLEEP_SECONDS, secs), "_meta": meta}
         s.pop("load", None)
+        if "gone" in s:
+            gv = _parse_optional_bool(s["gone"], "wait gone")
+            if gv:
+                s["gone"] = True
+            else:
+                s.pop("gone", None)
         if "duration" in s and "seconds" not in s and s["duration"] is not None:
             s["seconds"] = _parse_finite_float(s.pop("duration"), "wait seconds", min_value=0.0)
         elif "seconds" in s and s["seconds"] is not None:
@@ -616,6 +1063,8 @@ def normalize_step(step: Dict[str, Any]) -> Dict[str, Any]:
             raise Refused("js step requires non-empty 'code'")
         if "max_chars" in s:
             meta["max_chars"] = s.pop("max_chars")
+        if "maxChars" in s:
+            meta["max_chars"] = s.pop("maxChars")
 
     elif verb == "open":
         if not s.get("url"):
@@ -659,11 +1108,35 @@ def normalize_step(step: Dict[str, Any]) -> Dict[str, Any]:
             if max_items is not None:
                 s["max"] = int(max_items)
         if "diff" in s:
-            meta["diff"] = bool(s.pop("diff"))
+            diff_b = bool(s["diff"])
+            meta["diff"] = diff_b
+            if diff_b:
+                s["diff"] = True
+            else:
+                s.pop("diff", None)
+        vp = None
         if "viewport_only" in s:
-            meta["viewport_only"] = bool(s.pop("viewport_only"))
+            vp = bool(s.pop("viewport_only"))
         if "viewportOnly" in s:
-            meta["viewport_only"] = bool(s.pop("viewportOnly"))
+            vp = bool(s["viewportOnly"])
+        if vp is not None:
+            meta["viewport_only"] = vp
+            if vp:
+                s["viewportOnly"] = True
+            else:
+                s.pop("viewportOnly", None)
+        if "compact" in s:
+            comp = bool(s["compact"])
+            meta["compact"] = comp
+            if comp:
+                s["compact"] = True
+                meta["viewport_only"] = True
+            else:
+                s.pop("compact", None)
+        if "coords" in s and s["coords"] is not None:
+            c_val = _parse_optional_bool(s["coords"], "read coords")
+            s["coords"] = c_val
+            meta["coords"] = c_val
 
     elif verb == "find":
         if not isinstance(s.get("query"), str) or not s["query"].strip():
@@ -674,15 +1147,25 @@ def normalize_step(step: Dict[str, Any]) -> Dict[str, Any]:
                 s["max"] = int(max_items)
 
     elif verb == "text":
+        if "mode" in s and s["mode"] is not None:
+            m = str(s["mode"]).strip().lower()
+            if m not in ("text", "reader"):
+                raise Refused(f"text: invalid mode “{s['mode']}” (expected text|reader)")
+            s["mode"] = m
         if "max_chars" in s:
             max_chars = s.pop("max_chars")
             if max_chars is not None:
                 s.setdefault("max", int(max_chars))
                 meta["max_chars"] = int(max_chars)
+        if "maxChars" in s:
+            max_chars = s.pop("maxChars")
+            if max_chars is not None:
+                s.setdefault("max", int(max_chars))
+                meta["max_chars"] = int(max_chars)
 
     elif verb == "fill":
-        if not (s.get("ref") or s.get("selector")):
-            raise Refused("fill step requires 'ref' or 'selector'")
+        if not (s.get("ref") or s.get("selector") or s.get("match")):
+            raise Refused("fill step requires 'ref', 'selector', or 'match'")
         if "value" not in s:
             raise Refused("fill step requires 'value'")
 
@@ -697,7 +1180,14 @@ def normalize_step(step: Dict[str, Any]) -> Dict[str, Any]:
         s["width"] = _parse_finite_float(s["width"], "resize width", min_value=1.0)
         s["height"] = _parse_finite_float(s["height"], "resize height", min_value=1.0)
 
-    elif verb == "shot":
+    elif verb in ("shot", "capture"):
+        if "region_norm" in s:
+            rn = s.pop("region_norm")
+            if rn is not None and "regionNorm" not in s:
+                s["regionNorm"] = rn
+        if "regionNorm" in s and s["regionNorm"] is not None:
+            s["regionNorm"] = _parse_norm_region(s["regionNorm"], "regionNorm")
+            s.pop("ref", None)
         if "region" in s and s["region"] is not None:
             region = s.pop("region")
             if not isinstance(region, (list, tuple)) or len(region) != 4:
@@ -709,10 +1199,27 @@ def normalize_step(step: Dict[str, Any]) -> Dict[str, Any]:
             s["scale"] = _parse_finite_float(s["scale"], "shot scale", min_value=0.01)
         if "quality" in s and s["quality"] is not None:
             s["quality"] = _parse_finite_float(s["quality"], "shot quality", min_value=0.01)
-        if "path" in s:
-            meta["path"] = s.pop("path")
+        if "max_dim" in s:
+            md = s.pop("max_dim")
+            if md is not None and "maxDim" not in s:
+                s["maxDim"] = md
+        if "maxDim" in s and s["maxDim"] is not None:
+            s["maxDim"] = int(_parse_finite_float(s["maxDim"], "maxDim", min_value=64.0))
+        if "format" in s and s["format"] is not None:
+            fmt = str(s["format"]).strip().lower()
+            if fmt not in ("jpeg", "jpg", "webp"):
+                raise Refused(f"shot: invalid format “{s['format']}” (expected jpeg|webp)")
+            s["format"] = "jpeg" if fmt == "jpg" else fmt
+        if "annotate" in s and s["annotate"] is not None:
+            s["annotate"] = _parse_optional_bool(s["annotate"], "annotate")
+        if "viewport_only" in s:
+            s["viewportOnly"] = bool(s.pop("viewport_only"))
         if "inline" in s:
             meta["inline"] = bool(s.pop("inline"))
+        if "path" in s and s["path"]:
+            expanded = os.path.abspath(os.path.expanduser(str(s["path"])))
+            meta["path"] = expanded
+            s["path"] = expanded
 
     elif verb == "console":
         for k in ("pattern", "only_errors", "onlyErrors", "limit"):
@@ -763,8 +1270,14 @@ def normalize_step(step: Dict[str, Any]) -> Dict[str, Any]:
             s["files"] = encode_upload_files(paths)
         elif not s.get("files"):
             raise Refused("upload step requires 'paths' or 'files'")
-        if not (s.get("ref") or s.get("selector") or (s.get("x") is not None and s.get("y") is not None)):
-            raise Refused("upload step requires 'ref', 'selector', or 'coordinate'")
+        if not (
+            s.get("ref")
+            or s.get("selector")
+            or s.get("match")
+            or (s.get("x") is not None and s.get("y") is not None)
+            or s.get("norm") is not None
+        ):
+            raise Refused("upload step requires 'ref', 'selector', 'match', 'coordinate', or 'norm'")
 
     # Remove None values so Swift optional casts stay clean
     wire = {k: v for k, v in s.items() if v is not None}
@@ -820,6 +1333,11 @@ def filter_viewport_lines(text_or_lines: Union[str, Sequence[str]]) -> Union[str
     omitted = 0
 
     for line in lines:
+        if _OFFSCREEN_FOOTER_RE.match(line):
+            m_num = re.search(r"\d+", line)
+            if m_num:
+                omitted += int(m_num.group(0))
+            continue
         if line.startswith("— in frame "):
             pending_frame = line
             continue
@@ -838,6 +1356,18 @@ def filter_viewport_lines(text_or_lines: Union[str, Sequence[str]]) -> Union[str
         filtered.append(f"({omitted} offscreen elements omitted)")
 
     return "\n".join(filtered) if as_str else filtered
+
+
+def _strip_synthetic_footer(lines: Sequence[str]) -> Tuple[List[str], Optional[str]]:
+    """Separate synthetic `"(N offscreen elements omitted)"` footer from DOM element lines."""
+    clean: List[str] = []
+    footer: Optional[str] = None
+    for ln in lines:
+        if _OFFSCREEN_FOOTER_RE.match(ln):
+            footer = ln
+        else:
+            clean.append(ln)
+    return clean, footer
 
 
 def format_read_elements(
@@ -863,7 +1393,11 @@ def format_read_elements(
                     ref = el.get("ref", "?")
                     role = el.get("role", "element")
                     name = el.get("name")
-                    pos = f" @{el['x']},{el['y']}" if "x" in el and "y" in el else (" (offscreen)" if el.get("offscreen") else "")
+                    pos = (
+                        f" @{el['x']},{el['y']}"
+                        if "x" in el and "y" in el
+                        else (" (offscreen)" if el.get("offscreen") else "")
+                    )
                     label = f' "{name}"' if name else ""
                     parts.append(f"[{ref}] {role}{label}{pos}")
             page_text = "\n".join(parts)
@@ -946,15 +1480,59 @@ def format_network_requests(
     return reqs, truncate_text(rendered, max_chars)
 
 
+def _extract_image_b64(obj: Dict[str, Any]) -> Tuple[Optional[str], str]:
+    """Return `(base64_str_or_None, format_str)` checking `webp`, `jpeg`, and `data` keys."""
+    if obj.get("webp"):
+        return str(obj["webp"]), str(obj.get("format") or "webp")
+    if obj.get("jpeg"):
+        return str(obj["jpeg"]), str(obj.get("format") or "jpeg")
+    if obj.get("data"):
+        return str(obj["data"]), str(obj.get("format") or "jpeg")
+    return None, str(obj.get("format") or "jpeg")
+
+
 def _format_decorations(answer: Dict[str, Any]) -> List[str]:
     extra: List[str] = []
-    for d in answer.get("dialogs") or []:
-        how = "accepted" if d.get("accepted") else "refused"
-        answered = f", answered “{d['answered']}”" if d.get("answered") else ""
-        extra.append(f"the page asked ({d.get('kind')}): {d.get('message')} — {how}{answered}")
-    for t in answer.get("opened") or []:
-        extra.append(f"the page opened a new tab of Claude's: {t}")
+    dialogs = answer.get("dialogs")
+    if isinstance(dialogs, list):
+        for d in dialogs:
+            if isinstance(d, dict):
+                how = "accepted" if d.get("accepted") else "refused"
+                answered = f", answered “{d['answered']}”" if d.get("answered") else ""
+                extra.append(f"the page asked ({d.get('kind')}): {d.get('message')} — {how}{answered}")
+    elif isinstance(dialogs, int) and not isinstance(dialogs, bool) and dialogs > 0:
+        extra.append(f"dialogs: {dialogs}")
+    opened = answer.get("opened")
+    if isinstance(opened, list):
+        for t in opened:
+            extra.append(f"the page opened a new tab of Search's: {t}")
     return extra
+
+
+def format_observation(obs: Any) -> str:
+    """Format an attached Swift `observation` payload from fused action/batch calls."""
+    if obs is None:
+        return ""
+    if isinstance(obs, str):
+        return obs
+    if not isinstance(obs, dict):
+        return json.dumps(obs, ensure_ascii=False)
+    if "error" in obs:
+        return f"observation error: {obs['error']}"
+    if "page" in obs:
+        parts: List[str] = []
+        raw_b64, fmt = _extract_image_b64(obs)
+        if obs.get("path"):
+            parts.append(f"saved: {obs['path']} ({obs.get('width', '?')}×{obs.get('height', '?')})")
+        elif raw_b64:
+            parts.append(f"{obs.get('width', '?')}×{obs.get('height', '?')} {fmt} ({len(raw_b64) * 3 // 4} B)")
+        parts.append(str(obs["page"]))
+        return "\n".join(parts)
+    if "text" in obs and "title" in obs:
+        return format_answer("text", obs)
+    if "path" in obs or "webp" in obs or "jpeg" in obs or "data" in obs:
+        return format_answer("shot", obs)
+    return json.dumps(obs, ensure_ascii=False)
 
 
 def format_answer(verb: str, answer: Dict[str, Any], compact: bool = False) -> str:
@@ -964,18 +1542,38 @@ def format_answer(verb: str, answer: Dict[str, Any], compact: bool = False) -> s
         if "error" in answer:
             return f"error: {answer['error']}"
         lines = []
-        for d in answer.get("dialogs") or []:
-            how = "accepted" if d.get("accepted") else "refused"
-            answered = f", answered “{d['answered']}”" if d.get("answered") else ""
-            lines.append(f"{d.get('kind')}: {d.get('message')} — {how}{answered}")
+        raw_dialogs = answer.get("dialogs")
+        if isinstance(raw_dialogs, list):
+            for d in raw_dialogs:
+                if isinstance(d, dict):
+                    how = "accepted" if d.get("accepted") else "refused"
+                    answered = f", answered “{d['answered']}”" if d.get("answered") else ""
+                    lines.append(f"{d.get('kind')}: {d.get('message')} — {how}{answered}")
+        elif isinstance(raw_dialogs, int) and not isinstance(raw_dialogs, bool) and raw_dialogs > 0:
+            lines.append(f"dialogs: {raw_dialogs}")
         return "\n".join(lines) or "nothing was asked"
+
+    if answer.get("skipped") is True:
+        return f"skipped ({answer.get('error') or 'optional step did not match'})"
+
     extra = _format_decorations(answer)
-    clean = {k: v for k, v in answer.items() if k not in ("dialogs", "opened", "tab")}
+    obs = answer.get("observation")
+    clean = {k: v for k, v in answer.items() if k not in ("dialogs", "opened", "tab", "observation")}
 
     if "error" in clean:
         out = f"error: {clean['error']}"
     elif canon == "read":
         out = format_read_elements(clean)
+    elif canon == "capture":
+        parts = []
+        b64, fmt = _extract_image_b64(clean)
+        if clean.get("path"):
+            parts.append(f"{clean.get('width', '?')}×{clean.get('height', '?')} saved: {clean['path']}")
+        elif b64:
+            parts.append(f"{clean.get('width', '?')}×{clean.get('height', '?')} {fmt} ({len(b64) * 3 // 4} B)")
+        if clean.get("page"):
+            parts.append(str(clean["page"]))
+        out = "\n".join(parts) or json.dumps(clean, ensure_ascii=False)
     elif canon == "find":
         found = clean.get("found") or []
         out = "\n".join(found) if found else "nothing found"
@@ -999,12 +1597,14 @@ def format_answer(verb: str, answer: Dict[str, Any], compact: bool = False) -> s
         if clean.get("path"):
             out = f"{clean.get('width', '?')}×{clean.get('height', '?')} saved: {clean['path']}"
         else:
-            b64 = clean.get("jpeg") or ""
-            out = f"{clean.get('width', '?')}×{clean.get('height', '?')} jpeg ({len(b64) * 3 // 4} B)"
+            b64, fmt = _extract_image_b64(clean)
+            out = f"{clean.get('width', '?')}×{clean.get('height', '?')} {fmt} ({len(b64 or '') * 3 // 4} B)"
     elif canon == "console":
         _, out = format_console_messages(clean)
     elif canon == "network":
         _, out = format_network_requests(clean)
+    elif canon == "close" and compact and clean.get("closed"):
+        out = f"closed {clean['closed']}"
     elif compact and canon in MUTATING_VERBS and clean.get("ok") is not False:
         notes: List[str] = ["ok"]
         if clean.get("navigated"):
@@ -1014,11 +1614,14 @@ def format_answer(verb: str, answer: Dict[str, Any], compact: bool = False) -> s
             notes.append(f"url → {clean['url']}")
         if clean.get("note"):
             notes.append(str(clean["note"]))
-        if canon == "close" and clean.get("closed"):
-            notes = [f"closed {clean['closed']}"]
         out = " — ".join(notes)
     else:
         out = json.dumps(clean, ensure_ascii=False)
+
+    if obs is not None:
+        obs_str = format_observation(obs)
+        if obs_str:
+            out = f"{out}\n{obs_str}" if out else obs_str
 
     return out + ("\n" + "\n".join(extra) if extra else "")
 
@@ -1027,24 +1630,46 @@ def format_answer(verb: str, answer: Dict[str, Any], compact: bool = False) -> s
 
 
 class SnapshotCache:
-    """Thread-safe per-tab `(url, lines)` cache for compact `read_page` diffs."""
+    """Thread-safe per-`(tab_id, filter, viewport_only, selector)` cache for compact `read_page` diffs."""
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._entries: Dict[str, Tuple[str, List[str]]] = {}
+
+    @staticmethod
+    def _make_key(
+        tab_id: str,
+        filter_name: str = "interactive",
+        viewport_only: bool = False,
+        selector: str = "",
+    ) -> str:
+        base = str(tab_id or "__default__")
+        f_norm = (filter_name or "interactive").strip().lower()
+        s_norm = (selector or "").strip()
+        if f_norm == "interactive" and not viewport_only and not s_norm:
+            return base
+        return f"{base}|f={f_norm}|vp={int(bool(viewport_only))}|s={s_norm}"
 
     def diff(
         self,
         tab_id: str,
         url: str,
         lines: Union[str, Sequence[str]],
+        *,
+        filter_name: str = "interactive",
+        viewport_only: bool = False,
+        selector: str = "",
     ) -> Dict[str, Any]:
-        """Compute delta against the previous snapshot for `tab_id`.
+        """Compute delta against the previous snapshot for `(tab_id, filter, viewport_only, selector)`.
 
+        Never stores synthetic `"(N offscreen elements omitted)"` lines as DOM elements.
         Auto-resets to a full snapshot when no prior entry exists or `url` changed.
         """
-        cur_lines = lines.splitlines() if isinstance(lines, str) else list(lines)
-        key = str(tab_id or "__default__")
+        import difflib
+
+        raw_lines = lines.splitlines() if isinstance(lines, str) else list(lines)
+        cur_lines, _ = _strip_synthetic_footer(raw_lines)
+        key = self._make_key(tab_id, filter_name=filter_name, viewport_only=viewport_only, selector=selector)
         with self._lock:
             prev = self._entries.get(key)
             self._entries[key] = (url, list(cur_lines))
@@ -1057,7 +1682,7 @@ class SnapshotCache:
                 "added": cur_lines,
                 "removed": [],
                 "unchanged": 0,
-                "text": "\n".join(cur_lines),
+                "text": "\n".join(raw_lines),
             }
 
         prev_lines = prev[1]
@@ -1110,18 +1735,26 @@ class SnapshotCache:
         tab_id: str,
         url: str,
         lines: Union[str, Sequence[str]],
+        *,
+        filter_name: str = "interactive",
+        viewport_only: bool = False,
+        selector: str = "",
     ) -> None:
-        """Record a baseline snapshot for `tab_id` without computing a diff."""
-        cur_lines = lines.splitlines() if isinstance(lines, str) else list(lines)
-        key = str(tab_id or "__default__")
+        """Record a baseline snapshot without computing a diff."""
+        raw_lines = lines.splitlines() if isinstance(lines, str) else list(lines)
+        cur_lines, _ = _strip_synthetic_footer(raw_lines)
+        key = self._make_key(tab_id, filter_name=filter_name, viewport_only=viewport_only, selector=selector)
         with self._lock:
             self._entries[key] = (url, list(cur_lines))
 
     def invalidate(self, tab_id: Optional[str]) -> None:
         if not tab_id:
             return
+        prefix = f"{tab_id}|"
         with self._lock:
             self._entries.pop(str(tab_id), None)
+            for k in [key for key in self._entries if key.startswith(prefix)]:
+                self._entries.pop(k, None)
 
     def clear(self) -> None:
         with self._lock:
@@ -1202,8 +1835,14 @@ class TabHandle:
     def show(self) -> Dict[str, Any]:
         return self._client.show(tab_id=self.id)
 
-    def navigate(self, url: str, wait: bool = True, seconds: Optional[float] = None) -> Dict[str, Any]:
-        res = self._client.navigate(url, tab_id=self.id, wait=wait, seconds=seconds)
+    def navigate(
+        self,
+        url: str,
+        wait: bool = True,
+        seconds: Optional[float] = None,
+        observe: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        res = self._client.navigate(url, tab_id=self.id, wait=wait, seconds=seconds, observe=observe)
         self.info = res
         return res
 
@@ -1213,9 +1852,12 @@ class TabHandle:
         text: Optional[str] = None,
         idle: bool = False,
         seconds: Optional[float] = None,
+        *,
+        gone: bool = False,
+        url: Optional[str] = None,
     ) -> Dict[str, Any]:
         return self._client.wait_for(
-            tab_id=self.id, selector=selector, text=text, idle=idle, seconds=seconds
+            tab_id=self.id, selector=selector, text=text, idle=idle, seconds=seconds, gone=gone, url=url
         )
 
     def read(
@@ -1226,6 +1868,9 @@ class TabHandle:
         max_items: Optional[int] = None,
         diff: bool = False,
         viewport_only: bool = False,
+        *,
+        coords: Optional[bool] = None,
+        compact: bool = False,
     ) -> Dict[str, Any]:
         return self._client.read(
             tab_id=self.id,
@@ -1235,13 +1880,21 @@ class TabHandle:
             max_items=max_items,
             diff=diff,
             viewport_only=viewport_only,
+            coords=coords,
+            compact=compact,
         )
 
     def find(self, query: str, max_items: Optional[int] = None) -> Dict[str, Any]:
         return self._client.find(query, tab_id=self.id, max_items=max_items)
 
-    def text(self, max_chars: Optional[int] = None, ref: Optional[str] = None) -> Dict[str, Any]:
-        return self._client.text(tab_id=self.id, max_chars=max_chars, ref=ref)
+    def text(
+        self,
+        max_chars: Optional[int] = None,
+        ref: Optional[str] = None,
+        *,
+        mode: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        return self._client.text(tab_id=self.id, max_chars=max_chars, ref=ref, mode=mode)
 
     def js(self, code: str, max_chars: Optional[int] = None) -> Dict[str, Any]:
         return self._client.js(code, tab_id=self.id, max_chars=max_chars)
@@ -1254,6 +1907,14 @@ class TabHandle:
         button: str = "left",
         modifiers: Optional[str] = None,
         settle: Optional[bool] = None,
+        *,
+        match: Optional[str] = None,
+        role: Optional[str] = None,
+        nth: Optional[int] = None,
+        exact: Optional[bool] = None,
+        wait_ms: Optional[int] = None,
+        norm: Optional[Sequence[float]] = None,
+        observe: Optional[str] = None,
     ) -> Dict[str, Any]:
         return self._client.click(
             tab_id=self.id,
@@ -1263,6 +1924,13 @@ class TabHandle:
             button=button,
             modifiers=modifiers,
             settle=settle,
+            match=match,
+            role=role,
+            nth=nth,
+            exact=exact,
+            wait_ms=wait_ms,
+            norm=norm,
+            observe=observe,
         )
 
     def hover(
@@ -1270,8 +1938,28 @@ class TabHandle:
         ref: Optional[str] = None,
         selector: Optional[str] = None,
         coordinate: Optional[Sequence[float]] = None,
+        *,
+        match: Optional[str] = None,
+        role: Optional[str] = None,
+        nth: Optional[int] = None,
+        exact: Optional[bool] = None,
+        wait_ms: Optional[int] = None,
+        norm: Optional[Sequence[float]] = None,
+        observe: Optional[str] = None,
     ) -> Dict[str, Any]:
-        return self._client.hover(tab_id=self.id, ref=ref, selector=selector, coordinate=coordinate)
+        return self._client.hover(
+            tab_id=self.id,
+            ref=ref,
+            selector=selector,
+            coordinate=coordinate,
+            match=match,
+            role=role,
+            nth=nth,
+            exact=exact,
+            wait_ms=wait_ms,
+            norm=norm,
+            observe=observe,
+        )
 
     def type(
         self,
@@ -1281,6 +1969,11 @@ class TabHandle:
         coordinate: Optional[Sequence[float]] = None,
         keys: bool = False,
         settle: Optional[bool] = None,
+        *,
+        match: Optional[str] = None,
+        role: Optional[str] = None,
+        norm: Optional[Sequence[float]] = None,
+        observe: Optional[str] = None,
     ) -> Dict[str, Any]:
         return self._client.type(
             text,
@@ -1290,6 +1983,10 @@ class TabHandle:
             coordinate=coordinate,
             keys=keys,
             settle=settle,
+            match=match,
+            role=role,
+            norm=norm,
+            observe=observe,
         )
 
     def fill(
@@ -1297,16 +1994,36 @@ class TabHandle:
         value: Any,
         ref: Optional[str] = None,
         selector: Optional[str] = None,
+        *,
+        match: Optional[str] = None,
+        role: Optional[str] = None,
+        nth: Optional[int] = None,
+        exact: Optional[bool] = None,
+        wait_ms: Optional[int] = None,
+        observe: Optional[str] = None,
     ) -> Dict[str, Any]:
-        return self._client.fill(value, tab_id=self.id, ref=ref, selector=selector)
+        return self._client.fill(
+            value,
+            tab_id=self.id,
+            ref=ref,
+            selector=selector,
+            match=match,
+            role=role,
+            nth=nth,
+            exact=exact,
+            wait_ms=wait_ms,
+            observe=observe,
+        )
 
     def key(
         self,
         keys: str,
         repeat: Optional[int] = None,
         settle: Optional[bool] = None,
+        *,
+        observe: Optional[str] = None,
     ) -> Dict[str, Any]:
-        return self._client.key(keys, tab_id=self.id, repeat=repeat, settle=settle)
+        return self._client.key(keys, tab_id=self.id, repeat=repeat, settle=settle, observe=observe)
 
     def scroll(
         self,
@@ -1317,6 +2034,14 @@ class TabHandle:
         ref: Optional[str] = None,
         selector: Optional[str] = None,
         coordinate: Optional[Sequence[float]] = None,
+        *,
+        match: Optional[str] = None,
+        role: Optional[str] = None,
+        nth: Optional[int] = None,
+        exact: Optional[bool] = None,
+        wait_ms: Optional[int] = None,
+        norm: Optional[Sequence[float]] = None,
+        observe: Optional[str] = None,
     ) -> Dict[str, Any]:
         return self._client.scroll(
             tab_id=self.id,
@@ -1327,6 +2052,13 @@ class TabHandle:
             ref=ref,
             selector=selector,
             coordinate=coordinate,
+            match=match,
+            role=role,
+            nth=nth,
+            exact=exact,
+            wait_ms=wait_ms,
+            norm=norm,
+            observe=observe,
         )
 
     def drag(
@@ -1336,6 +2068,10 @@ class TabHandle:
         to_ref: Optional[str] = None,
         to_coordinate: Optional[Sequence[float]] = None,
         settle: Optional[bool] = None,
+        *,
+        norm: Optional[Sequence[float]] = None,
+        to_norm: Optional[Sequence[float]] = None,
+        observe: Optional[str] = None,
     ) -> Dict[str, Any]:
         return self._client.drag(
             tab_id=self.id,
@@ -1344,6 +2080,9 @@ class TabHandle:
             to_ref=to_ref,
             to_coordinate=to_coordinate,
             settle=settle,
+            norm=norm,
+            to_norm=to_norm,
+            observe=observe,
         )
 
     def shot(
@@ -1354,9 +2093,50 @@ class TabHandle:
         ref: Optional[str] = None,
         selector: Optional[str] = None,
         region: Optional[Sequence[float]] = None,
+        *,
+        format: Optional[str] = None,
+        max_dim: Optional[int] = None,
+        annotate: bool = False,
+        region_norm: Optional[Sequence[float]] = None,
+        match: Optional[str] = None,
     ) -> Dict[str, Any]:
         return self._client.shot(
-            tab_id=self.id, scale=scale, quality=quality, path=path, ref=ref, selector=selector, region=region
+            tab_id=self.id,
+            scale=scale,
+            quality=quality,
+            path=path,
+            ref=ref,
+            selector=selector,
+            region=region,
+            format=format,
+            max_dim=max_dim,
+            annotate=annotate,
+            region_norm=region_norm,
+            match=match,
+        )
+
+    def capture(
+        self,
+        *,
+        annotate: bool = True,
+        scale: float = 0.5,
+        quality: float = 0.7,
+        max_dim: int = 1280,
+        viewport_only: bool = True,
+        coords: bool = False,
+        path: Optional[str] = None,
+        format: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        return self._client.capture(
+            tab_id=self.id,
+            annotate=annotate,
+            scale=scale,
+            quality=quality,
+            max_dim=max_dim,
+            viewport_only=viewport_only,
+            coords=coords,
+            path=path,
+            format=format,
         )
 
     def console(
@@ -1397,8 +2177,10 @@ class TabHandle:
         paths: Sequence[str],
         ref: Optional[str] = None,
         selector: Optional[str] = None,
+        *,
+        match: Optional[str] = None,
     ) -> Dict[str, Any]:
-        return self._client.upload(paths, tab_id=self.id, ref=ref, selector=selector)
+        return self._client.upload(paths, tab_id=self.id, ref=ref, selector=selector, match=match)
 
     def batch(
         self,
@@ -1407,6 +2189,10 @@ class TabHandle:
         stop_on_error: bool = True,
         timeout: Optional[float] = None,
         settle: Optional[bool] = None,
+        *,
+        observe: Optional[str] = None,
+        auto_close: Optional[bool] = None,
+        step_seconds: Optional[float] = None,
     ) -> Dict[str, Any]:
         return self._client.execute_batch(
             steps,
@@ -1415,11 +2201,14 @@ class TabHandle:
             stop_on_error=stop_on_error,
             timeout=timeout,
             settle=settle,
+            observe=observe,
+            auto_close=auto_close,
+            step_seconds=step_seconds,
         )
 
 
 class SearchClient:
-    """Thread-safe high-level client for Search's `bench.sock`."""
+    """Thread-safe high-level client for Search's `bench.sock` with keepalive pooling."""
 
     def __init__(
         self,
@@ -1428,6 +2217,8 @@ class SearchClient:
         timeout: float = DEFAULT_TIMEOUT,
         auto_launch: bool = True,
         from_tag: Optional[str] = None,
+        *,
+        keepalive: bool = True,
     ) -> None:
         self._lock = threading.RLock()
         self.world = normalize_world(world) if world is not None else None
@@ -1435,8 +2226,22 @@ class SearchClient:
         self.timeout = float(timeout)
         self.auto_launch = bool(auto_launch)
         self.from_tag = from_tag
+        self.keepalive = bool(keepalive)
         self._current_tab: Optional[str] = None
         self.snapshots = SnapshotCache()
+        self._pool = _SocketPool()
+
+    def close_pool(self) -> None:
+        self._pool.close_all()
+
+    def abort_request(self, cancel_key: str) -> bool:
+        return abort_request(cancel_key)
+
+    def __del__(self) -> None:
+        try:
+            self._pool.close_all()
+        except Exception:
+            pass
 
     @property
     def current_tab(self) -> Optional[str]:
@@ -1467,6 +2272,8 @@ class SearchClient:
         cmd: Dict[str, Any],
         timeout: Optional[float] = None,
         check_ok: bool = True,
+        *,
+        cancel_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Send a raw command dict to `bench.sock` (does NOT hold `_lock` during I/O)."""
         eff_timeout = self.timeout if timeout is None else float(timeout)
@@ -1479,6 +2286,9 @@ class SearchClient:
                 world=self.world,
                 check_ok=check_ok,
                 from_tag=self.from_tag,
+                keepalive=self.keepalive,
+                pool=self._pool if self.keepalive else None,
+                cancel_key=cancel_key,
             )
         except Refused as exc:
             # Clear stale current_tab when Search reports "no tab"
@@ -1490,8 +2300,8 @@ class SearchClient:
 
     # MARK: - Core Tab & Navigation Methods
 
-    def tabs(self) -> Dict[str, Any]:
-        return self.ask({"do": "a.tabs"})
+    def tabs(self, *, cancel_key: Optional[str] = None) -> Dict[str, Any]:
+        return self.ask({"do": "a.tabs"}, cancel_key=cancel_key)
 
     def open(
         self,
@@ -1505,6 +2315,7 @@ class SearchClient:
         height: Optional[float] = None,
         show: bool = False,
         remember: bool = True,
+        cancel_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         if not isinstance(wait, bool):
             raise Refused("wait must be a boolean")
@@ -1528,13 +2339,12 @@ class SearchClient:
             req["seconds"] = secs_val
 
         req_timeout = (secs_val + 5.0 + PATIENCE) if secs_val is not None else max(self.timeout, DEFAULT_TIMEOUT + PATIENCE)
-        answer = self.ask(req, timeout=req_timeout)
+        answer = self.ask(req, timeout=req_timeout, cancel_key=cancel_key)
         tid = answer.get("id")
 
-        # Safety guard matching search_mcp.py: an older Search without private
-        # support would open a regular tab; verify `shy` (already in describe(tab)).
+        # Safety guard: an older Search without private support would open a regular tab.
         if private and tid and answer.get("shy") is not True:
-            tabs_resp = self.ask({"do": "a.tabs"})
+            tabs_resp = self.ask({"do": "a.tabs"}, cancel_key=cancel_key)
             tab_entry = next((t for t in tabs_resp.get("tabs", []) if t.get("id") == tid), None)
             if not (tab_entry and tab_entry.get("shy")):
                 try:
@@ -1552,19 +2362,19 @@ class SearchClient:
                 self.current_tab = tid
         return answer
 
-    def close(self, tab_id: Optional[str] = None) -> Dict[str, Any]:
+    def close(self, tab_id: Optional[str] = None, *, cancel_key: Optional[str] = None) -> Dict[str, Any]:
         tid = self._resolve_tab(tab_id, remember=False)
         if not tid:
             raise Refused("which tab? specify tab_id or call tabs()")
-        answer = self.ask({"do": "a.close", "id": tid})
+        answer = self.ask({"do": "a.close", "id": tid}, cancel_key=cancel_key)
         self.snapshots.invalidate(tid)
         with self._lock:
             if self._current_tab == tid:
                 self._current_tab = None
         return answer
 
-    def show(self, tab_id: Optional[str] = None) -> Dict[str, Any]:
-        return self.ask(self._with_tab({"do": "a.show"}, tab_id))
+    def show(self, tab_id: Optional[str] = None, *, cancel_key: Optional[str] = None) -> Dict[str, Any]:
+        return self.ask(self._with_tab({"do": "a.show"}, tab_id), cancel_key=cancel_key)
 
     def navigate(
         self,
@@ -1572,13 +2382,17 @@ class SearchClient:
         tab_id: Optional[str] = None,
         wait: bool = True,
         seconds: Optional[float] = None,
+        *,
+        observe: Optional[str] = None,
+        cancel_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         if not isinstance(wait, bool):
             raise Refused("wait must be a boolean")
         secs_val = _parse_finite_float(seconds, "seconds", min_value=0.0) if seconds is not None else None
+        obs = _parse_observe(observe)
         tid = self._resolve_tab(tab_id)
         if not tid and url not in ("back", "forward", "reload", "hard", "empty"):
-            return self.open(url=url, wait=wait, seconds=secs_val)
+            return self.open(url=url, wait=wait, seconds=secs_val, cancel_key=cancel_key)
         req: Dict[str, Any] = {"do": "a.navigate", "url": url}
         if tid:
             req["id"] = tid
@@ -1586,12 +2400,15 @@ class SearchClient:
             req["wait"] = False
         if secs_val is not None:
             req["seconds"] = secs_val
+        if obs is not None:
+            req["observe"] = obs
         req_timeout = (secs_val + 5.0 + PATIENCE) if secs_val is not None else max(self.timeout, DEFAULT_TIMEOUT + PATIENCE)
-        answer = self.ask(req, timeout=req_timeout)
+        answer = self.ask(req, timeout=req_timeout, cancel_key=cancel_key)
         new_tid = answer.get("id") or tid
         if new_tid:
             self.snapshots.invalidate(new_tid)
-            self.current_tab = new_tid
+            if tid is not None or tab_id is not None:
+                self.current_tab = new_tid
         return answer
 
     def wait_for(
@@ -1602,7 +2419,10 @@ class SearchClient:
         idle: bool = False,
         seconds: Optional[float] = None,
         *,
+        gone: bool = False,
+        url: Optional[str] = None,
         remember: bool = True,
+        cancel_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         secs = 10.0 if seconds is None else _parse_finite_float(seconds, "seconds", min_value=0.0)
         req = self._with_tab({"do": "a.wait", "seconds": secs}, tab_id, remember=remember)
@@ -1612,7 +2432,11 @@ class SearchClient:
             req["text"] = text
         if idle:
             req["idle"] = True
-        return self.ask(req, timeout=secs + 5.0 + PATIENCE)
+        if gone:
+            req["gone"] = True
+        if url:
+            req["url"] = url
+        return self.ask(req, timeout=secs + 5.0 + PATIENCE, cancel_key=cancel_key)
 
     # MARK: - Reading & Inspection
 
@@ -1621,17 +2445,32 @@ class SearchClient:
         answer: Dict[str, Any],
         tab_id: Optional[str],
         *,
+        filter_name: str = "interactive",
         viewport_only: bool = False,
+        selector: str = "",
         diff: bool = False,
         seed: bool = False,
         scoped: bool = False,
     ) -> Dict[str, Any]:
         out = dict(answer)
+        # If Swift natively computed the diff (Contract #8), honor it directly and keep client cache aligned.
+        if diff and (out.get("diff") is True or "unchanged" in out or out.get("nativeDiff") is True):
+            page_text = format_read_elements(out, viewport_only=False)
+            out["page"] = page_text
+            if not isinstance(out.get("diff"), dict):
+                is_diff = bool(out["diff"]) if isinstance(out.get("diff"), bool) else True
+                is_changed = bool(out.get("changed")) if "changed" in out else (not bool(out.get("unchanged")))
+                out["diff"] = {
+                    "is_diff": is_diff,
+                    "changed": is_changed,
+                    "text": page_text,
+                }
+            return out
+
         page_text = format_read_elements(out, viewport_only=viewport_only)
         out["page"] = page_text
         if scoped:
-            # Scoped reads (`ref` or `selector`) must NEVER seed or overwrite
-            # the tab's full-page SnapshotCache baseline.
+            # Scoped reads (`ref` or `selector`) must NEVER poison the full-page baseline.
             if diff:
                 url, header_lines, elem_lines = parse_read_page(page_text)
                 out["diff"] = {
@@ -1645,10 +2484,18 @@ class SearchClient:
                 }
                 out["page"] = "\n".join([*header_lines, *elem_lines]) if header_lines else out["diff"]["text"]
             return out
+
         if diff:
             url, header_lines, elem_lines = parse_read_page(page_text)
             cache_key = str(out.get("tab") or tab_id or self.current_tab or "__default__")
-            delta = self.snapshots.diff(cache_key, url, elem_lines)
+            delta = self.snapshots.diff(
+                cache_key,
+                url,
+                elem_lines,
+                filter_name=filter_name,
+                viewport_only=viewport_only,
+                selector=selector,
+            )
             out["diff"] = delta
             if delta["is_diff"]:
                 out["page"] = delta["text"]
@@ -1658,7 +2505,14 @@ class SearchClient:
             cache_key = out.get("tab") or tab_id
             if cache_key:
                 url, _, elem_lines = parse_read_page(page_text)
-                self.snapshots.seed(str(cache_key), url, elem_lines)
+                self.snapshots.seed(
+                    str(cache_key),
+                    url,
+                    elem_lines,
+                    filter_name=filter_name,
+                    viewport_only=viewport_only,
+                    selector=selector,
+                )
         return out
 
     def read(
@@ -1671,11 +2525,17 @@ class SearchClient:
         diff: bool = False,
         viewport_only: bool = False,
         *,
+        coords: Optional[bool] = None,
+        compact: bool = False,
         remember: bool = True,
+        seed_cache: Optional[bool] = None,
+        cancel_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         if selector is not None:
             if not isinstance(selector, str) or not selector.strip():
                 raise Refused("read selector must be a non-empty string")
+        eff_vp = bool(viewport_only or compact)
+        eff_filter = filter or "interactive"
         req = self._with_tab({"do": "a.read"}, tab_id, remember=remember)
         if filter is not None:
             req["filter"] = filter
@@ -1685,16 +2545,29 @@ class SearchClient:
             req["selector"] = selector
         if max_items is not None:
             req["max"] = int(max_items)
-        answer = self.ask(req)
+        if eff_vp:
+            req["viewportOnly"] = True
+        if compact:
+            req["compact"] = True
+        if coords is not None:
+            req["coords"] = bool(coords)
+        if diff:
+            req["diff"] = True
+        answer = self.ask(req, cancel_key=cancel_key)
+        # Do NOT overwrite self.current_tab when tab_id was omitted (prevents hijacking user's front tab).
         tid = answer.get("tab") or req.get("id")
-        if remember and tid and tab_id is None and self.current_tab is None:
-            self.current_tab = tid
         is_scoped = (ref is not None) or (selector is not None)
-        should_seed = bool(not diff and remember and not is_scoped and tid is not None)
+        should_seed = (
+            bool(seed_cache)
+            if seed_cache is not None
+            else bool(not diff and remember and not is_scoped and tid is not None)
+        )
         return self._postprocess_read(
             answer,
             tid,
-            viewport_only=viewport_only,
+            filter_name=eff_filter,
+            viewport_only=eff_vp,
+            selector=selector or "",
             diff=diff,
             seed=should_seed,
             scoped=is_scoped,
@@ -1707,11 +2580,12 @@ class SearchClient:
         max_items: Optional[int] = None,
         *,
         remember: bool = True,
+        cancel_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         req = self._with_tab({"do": "a.find", "query": query}, tab_id, remember=remember)
         if max_items is not None:
             req["max"] = int(max_items)
-        return self.ask(req)
+        return self.ask(req, cancel_key=cancel_key)
 
     def text(
         self,
@@ -1719,14 +2593,21 @@ class SearchClient:
         max_chars: Optional[int] = None,
         *,
         ref: Optional[str] = None,
+        mode: Optional[str] = None,
         remember: bool = True,
+        cancel_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         req = self._with_tab({"do": "a.text"}, tab_id, remember=remember)
         if ref is not None:
             req["ref"] = ref
+        if mode is not None:
+            m = str(mode).strip().lower()
+            if m not in ("text", "reader"):
+                raise Refused(f"text: invalid mode “{mode}” (expected text|reader)")
+            req["mode"] = m
         if max_chars is not None:
             req["max"] = int(max_chars)
-        answer = self.ask(req)
+        answer = self.ask(req, cancel_key=cancel_key)
         if max_chars is not None and isinstance(answer.get("text"), str) and len(answer["text"]) > max_chars:
             answer = dict(answer)
             answer["text"] = answer["text"][:max_chars]
@@ -1740,9 +2621,10 @@ class SearchClient:
         max_chars: Optional[int] = None,
         *,
         remember: bool = True,
+        cancel_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         req = self._with_tab({"do": "a.js", "code": code}, tab_id, remember=remember)
-        answer = self.ask(req)
+        answer = self.ask(req, cancel_key=cancel_key)
         if max_chars is not None:
             out = dict(answer)
             val = out.get("value")
@@ -1763,10 +2645,11 @@ class SearchClient:
         *,
         max_chars: Optional[int] = None,
         remember: bool = True,
+        cancel_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         compile_regex_safe(pattern)
         req = self._with_tab({"do": "a.console", "clear": bool(clear)}, tab_id, remember=remember)
-        answer = self.ask(req)
+        answer = self.ask(req, cancel_key=cancel_key)
         msgs, rendered = format_console_messages(
             answer, pattern=pattern, only_errors=only_errors, limit=limit, max_chars=max_chars
         )
@@ -1782,20 +2665,44 @@ class SearchClient:
         *,
         max_chars: Optional[int] = None,
         remember: bool = True,
+        cancel_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         compile_regex_safe(pattern)
         req = self._with_tab({"do": "a.network", "clear": bool(clear)}, tab_id, remember=remember)
-        answer = self.ask(req)
+        answer = self.ask(req, cancel_key=cancel_key)
         reqs, rendered = format_network_requests(
             answer, pattern=pattern, failed_only=failed_only, limit=limit, max_chars=max_chars
         )
         return {"since": answer.get("since"), "requests": reqs, "count": len(reqs), "text": rendered}
 
-    # MARK: - Interaction, Screenshots, Resize, Dialogs, Upload
+    # MARK: - Interaction, Screenshots, Capture, Resize, Dialogs, Upload
 
     def _invalidate_if_navigated(self, tab_id: Optional[str], answer: Dict[str, Any]) -> None:
         if tab_id and (answer.get("navigated") or answer.get("url")):
             self.snapshots.invalidate(tab_id)
+
+    @staticmethod
+    def _apply_semantic(
+        req: Dict[str, Any],
+        *,
+        match: Optional[str] = None,
+        role: Optional[str] = None,
+        nth: Optional[int] = None,
+        exact: Optional[bool] = None,
+        wait_ms: Optional[int] = None,
+    ) -> None:
+        if match:
+            req["match"] = str(match)
+        if role:
+            req["role"] = str(role)
+        if nth is not None:
+            if isinstance(nth, bool):
+                raise Refused("nth must be an integer")
+            req["nth"] = int(nth)
+        if exact is not None:
+            req["exact"] = bool(exact)
+        if wait_ms is not None:
+            req["waitMs"] = int(_parse_finite_float(wait_ms, "wait_ms", min_value=0.0))
 
     def click(
         self,
@@ -1806,20 +2713,35 @@ class SearchClient:
         button: str = "left",
         modifiers: Optional[str] = None,
         settle: Optional[bool] = None,
+        *,
+        match: Optional[str] = None,
+        role: Optional[str] = None,
+        nth: Optional[int] = None,
+        exact: Optional[bool] = None,
+        wait_ms: Optional[int] = None,
+        norm: Optional[Sequence[float]] = None,
+        observe: Optional[str] = None,
+        cancel_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         settle_val = _parse_optional_bool(settle, "settle")
+        obs = _parse_observe(observe)
         req = self._with_tab({"do": "a.click", "button": button}, tab_id)
         if ref:
             req["ref"] = ref
         if selector:
             req["selector"] = selector
-        if coordinate is not None:
+        self._apply_semantic(req, match=match, role=role, nth=nth, exact=exact, wait_ms=wait_ms)
+        if norm is not None:
+            req["norm"] = _parse_norm_xy(norm, "norm")
+        elif coordinate is not None:
             req["x"], req["y"] = _parse_xy(coordinate, "coordinate")
         if modifiers:
             req["mods"] = modifiers
         if settle_val is not None:
             req["settle"] = settle_val
-        answer = self.ask(req)
+        if obs is not None:
+            req["observe"] = obs
+        answer = self.ask(req, cancel_key=cancel_key)
         self._invalidate_if_navigated(req.get("id"), answer)
         return answer
 
@@ -1829,15 +2751,30 @@ class SearchClient:
         ref: Optional[str] = None,
         selector: Optional[str] = None,
         coordinate: Optional[Sequence[float]] = None,
+        *,
+        match: Optional[str] = None,
+        role: Optional[str] = None,
+        nth: Optional[int] = None,
+        exact: Optional[bool] = None,
+        wait_ms: Optional[int] = None,
+        norm: Optional[Sequence[float]] = None,
+        observe: Optional[str] = None,
+        cancel_key: Optional[str] = None,
     ) -> Dict[str, Any]:
+        obs = _parse_observe(observe)
         req = self._with_tab({"do": "a.hover"}, tab_id)
         if ref:
             req["ref"] = ref
         if selector:
             req["selector"] = selector
-        if coordinate is not None:
+        self._apply_semantic(req, match=match, role=role, nth=nth, exact=exact, wait_ms=wait_ms)
+        if norm is not None:
+            req["norm"] = _parse_norm_xy(norm, "norm")
+        elif coordinate is not None:
             req["x"], req["y"] = _parse_xy(coordinate, "coordinate")
-        return self.ask(req)
+        if obs is not None:
+            req["observe"] = obs
+        return self.ask(req, cancel_key=cancel_key)
 
     def type(
         self,
@@ -1848,20 +2785,35 @@ class SearchClient:
         coordinate: Optional[Sequence[float]] = None,
         keys: bool = False,
         settle: Optional[bool] = None,
+        *,
+        match: Optional[str] = None,
+        role: Optional[str] = None,
+        nth: Optional[int] = None,
+        exact: Optional[bool] = None,
+        wait_ms: Optional[int] = None,
+        norm: Optional[Sequence[float]] = None,
+        observe: Optional[str] = None,
+        cancel_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         settle_val = _parse_optional_bool(settle, "settle")
+        obs = _parse_observe(observe)
         req = self._with_tab({"do": "a.type", "text": str(text)}, tab_id)
         if ref:
             req["ref"] = ref
         if selector:
             req["selector"] = selector
-        if coordinate is not None:
+        self._apply_semantic(req, match=match, role=role, nth=nth, exact=exact, wait_ms=wait_ms)
+        if norm is not None:
+            req["norm"] = _parse_norm_xy(norm, "norm")
+        elif coordinate is not None:
             req["x"], req["y"] = _parse_xy(coordinate, "coordinate")
         if keys:
             req["keys"] = True
         if settle_val is not None:
             req["settle"] = settle_val
-        answer = self.ask(req)
+        if obs is not None:
+            req["observe"] = obs
+        answer = self.ask(req, cancel_key=cancel_key)
         self._invalidate_if_navigated(req.get("id"), answer)
         return answer
 
@@ -1871,13 +2823,25 @@ class SearchClient:
         tab_id: Optional[str] = None,
         ref: Optional[str] = None,
         selector: Optional[str] = None,
+        *,
+        match: Optional[str] = None,
+        role: Optional[str] = None,
+        nth: Optional[int] = None,
+        exact: Optional[bool] = None,
+        wait_ms: Optional[int] = None,
+        observe: Optional[str] = None,
+        cancel_key: Optional[str] = None,
     ) -> Dict[str, Any]:
+        obs = _parse_observe(observe)
         req = self._with_tab({"do": "a.fill", "value": value}, tab_id)
         if ref:
             req["ref"] = ref
         if selector:
             req["selector"] = selector
-        return self.ask(req)
+        self._apply_semantic(req, match=match, role=role, nth=nth, exact=exact, wait_ms=wait_ms)
+        if obs is not None:
+            req["observe"] = obs
+        return self.ask(req, cancel_key=cancel_key)
 
     def key(
         self,
@@ -1885,14 +2849,20 @@ class SearchClient:
         tab_id: Optional[str] = None,
         repeat: Optional[int] = None,
         settle: Optional[bool] = None,
+        *,
+        observe: Optional[str] = None,
+        cancel_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         settle_val = _parse_optional_bool(settle, "settle")
+        obs = _parse_observe(observe)
         req = self._with_tab({"do": "a.key", "keys": keys}, tab_id)
         if repeat is not None:
             req["repeat"] = int(repeat)
         if settle_val is not None:
             req["settle"] = settle_val
-        answer = self.ask(req)
+        if obs is not None:
+            req["observe"] = obs
+        answer = self.ask(req, cancel_key=cancel_key)
         self._invalidate_if_navigated(req.get("id"), answer)
         return answer
 
@@ -1906,7 +2876,17 @@ class SearchClient:
         ref: Optional[str] = None,
         selector: Optional[str] = None,
         coordinate: Optional[Sequence[float]] = None,
+        *,
+        match: Optional[str] = None,
+        role: Optional[str] = None,
+        nth: Optional[int] = None,
+        exact: Optional[bool] = None,
+        wait_ms: Optional[int] = None,
+        norm: Optional[Sequence[float]] = None,
+        observe: Optional[str] = None,
+        cancel_key: Optional[str] = None,
     ) -> Dict[str, Any]:
+        obs = _parse_observe(observe)
         req = self._with_tab({"do": "a.scroll"}, tab_id)
         if direction is not None:
             d = str(direction).lower()
@@ -1922,9 +2902,14 @@ class SearchClient:
             req["ref"] = ref
         if selector:
             req["selector"] = selector
-        if coordinate is not None:
+        self._apply_semantic(req, match=match, role=role, nth=nth, exact=exact, wait_ms=wait_ms)
+        if norm is not None:
+            req["norm"] = _parse_norm_xy(norm, "norm")
+        elif coordinate is not None:
             req["x"], req["y"] = _parse_xy(coordinate, "coordinate")
-        return self.ask(req)
+        if obs is not None:
+            req["observe"] = obs
+        return self.ask(req, cancel_key=cancel_key)
 
     def drag(
         self,
@@ -1934,20 +2919,32 @@ class SearchClient:
         to_ref: Optional[str] = None,
         to_coordinate: Optional[Sequence[float]] = None,
         settle: Optional[bool] = None,
+        *,
+        norm: Optional[Sequence[float]] = None,
+        to_norm: Optional[Sequence[float]] = None,
+        observe: Optional[str] = None,
+        cancel_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         settle_val = _parse_optional_bool(settle, "settle")
+        obs = _parse_observe(observe)
         req = self._with_tab({"do": "a.drag"}, tab_id)
         if ref:
             req["ref"] = ref
-        if coordinate is not None:
+        if norm is not None:
+            req["norm"] = _parse_norm_xy(norm, "norm")
+        elif coordinate is not None:
             req["x"], req["y"] = _parse_xy(coordinate, "coordinate")
         if to_ref:
             req["toRef"] = to_ref
-        if to_coordinate is not None:
+        if to_norm is not None:
+            req["toNorm"] = _parse_norm_xy(to_norm, "to_norm")
+        elif to_coordinate is not None:
             req["toX"], req["toY"] = _parse_xy(to_coordinate, "to_coordinate")
         if settle_val is not None:
             req["settle"] = settle_val
-        answer = self.ask(req)
+        if obs is not None:
+            req["observe"] = obs
+        answer = self.ask(req, cancel_key=cancel_key)
         self._invalidate_if_navigated(req.get("id"), answer)
         return answer
 
@@ -1960,15 +2957,35 @@ class SearchClient:
         *,
         ref: Optional[str] = None,
         selector: Optional[str] = None,
+        match: Optional[str] = None,
+        role: Optional[str] = None,
         region: Optional[Sequence[float]] = None,
+        region_norm: Optional[Sequence[float]] = None,
+        format: Optional[str] = None,
+        max_dim: Optional[int] = None,
+        annotate: bool = False,
         remember: bool = True,
+        cancel_key: Optional[str] = None,
     ) -> Dict[str, Any]:
+        import base64
+
         req = self._with_tab({"do": "a.shot"}, tab_id, remember=remember)
         if scale is not None:
             req["scale"] = _parse_finite_float(scale, "scale", min_value=0.01)
         if quality is not None:
             req["quality"] = _parse_finite_float(quality, "quality", min_value=0.01)
-        if region is not None:
+        if format is not None:
+            fmt = str(format).strip().lower()
+            if fmt not in ("jpeg", "jpg", "webp"):
+                raise Refused(f"shot: invalid format “{format}” (expected jpeg|webp)")
+            req["format"] = "jpeg" if fmt == "jpg" else fmt
+        if max_dim is not None:
+            req["maxDim"] = int(_parse_finite_float(max_dim, "max_dim", min_value=64.0))
+        if annotate:
+            req["annotate"] = True
+        if region_norm is not None:
+            req["regionNorm"] = _parse_norm_region(region_norm, "region_norm")
+        elif region is not None:
             if len(region) != 4:
                 raise Refused("region must be [x0, y0, x1, y1]")
             x0, y0, x1, y1 = (_parse_finite_float(v, "region") for v in region)
@@ -1978,11 +2995,107 @@ class SearchClient:
                 req["ref"] = ref
             if selector:
                 req["selector"] = selector
-        answer = self.ask(req)
-        if path and answer.get("jpeg"):
-            out_path = _write_private_bytes(path, base64.b64decode(answer["jpeg"]))
+            self._apply_semantic(req, match=match, role=role)
+        # Note: if `path` is requested AND we may run against either upgraded Swift (direct disk write)
+        # or legacy Search (returns base64 `jpeg` without writing `path`), pass `path` only when not
+        # overwriting a symlink (keep atomic 0o600 client fallback when server returns base64).
+        expanded_path = os.path.abspath(os.path.expanduser(path)) if path else None
+        if expanded_path and not os.path.islink(expanded_path):
+            req["path"] = expanded_path
+        answer = self.ask(req, cancel_key=cancel_key)
+        raw_b64, _ = _extract_image_b64(answer)
+        if expanded_path and raw_b64 and not (answer.get("path") and os.path.exists(str(answer["path"]))):
+            out_path = _write_private_bytes(expanded_path, base64.b64decode(raw_b64))
             answer = dict(answer)
             answer["path"] = out_path
+        elif expanded_path and answer.get("path") and os.path.exists(str(answer["path"])):
+            try:
+                os.chmod(str(answer["path"]), 0o600)
+            except OSError:
+                pass
+        return answer
+
+    def capture(
+        self,
+        tab_id: Optional[str] = None,
+        *,
+        annotate: bool = True,
+        scale: float = 0.5,
+        quality: float = 0.7,
+        max_dim: int = 1280,
+        viewport_only: bool = True,
+        coords: bool = False,
+        path: Optional[str] = None,
+        format: Optional[str] = None,
+        remember: bool = True,
+        cancel_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Atomic synced Set-of-Mark screenshot + compact `a.read` (falls back on legacy Search)."""
+        import base64
+
+        req = self._with_tab(
+            {
+                "do": "a.capture",
+                "annotate": bool(annotate),
+                "scale": _parse_finite_float(scale, "scale", min_value=0.01),
+                "quality": _parse_finite_float(quality, "quality", min_value=0.01),
+                "maxDim": int(_parse_finite_float(max_dim, "max_dim", min_value=64.0)),
+                "viewportOnly": bool(viewport_only),
+                "coords": bool(coords),
+            },
+            tab_id,
+            remember=remember,
+        )
+        if format is not None:
+            fmt = str(format).strip().lower()
+            if fmt not in ("jpeg", "jpg", "webp"):
+                raise Refused(f"capture: invalid format “{format}” (expected jpeg|webp)")
+            req["format"] = "jpeg" if fmt == "jpg" else fmt
+        expanded_path = os.path.abspath(os.path.expanduser(path)) if path else None
+        if expanded_path and not os.path.islink(expanded_path):
+            req["path"] = expanded_path
+
+        try:
+            answer = self.ask(req, cancel_key=cancel_key)
+        except Refused as exc:
+            if "unknown command" not in str(exc).lower():
+                raise
+            # Graceful fallback for older Search.app without native `a.capture`.
+            s_ans = self.shot(
+                tab_id=tab_id,
+                scale=scale,
+                quality=quality,
+                path=expanded_path,
+                format=format,
+                max_dim=max_dim,
+                annotate=annotate,
+                remember=remember,
+                cancel_key=cancel_key,
+            )
+            r_ans = self.read(
+                tab_id=tab_id,
+                viewport_only=viewport_only,
+                coords=coords,
+                remember=remember,
+                cancel_key=cancel_key,
+            )
+            merged = dict(s_ans)
+            merged["page"] = r_ans.get("page", "")
+            merged["count"] = r_ans.get("count", 0)
+            if r_ans.get("tab"):
+                merged["tab"] = r_ans["tab"]
+            return merged
+
+        raw_b64, _ = _extract_image_b64(answer)
+        if expanded_path and raw_b64 and not (answer.get("path") and os.path.exists(str(answer["path"]))):
+            out_path = _write_private_bytes(expanded_path, base64.b64decode(raw_b64))
+            answer = dict(answer)
+            answer["path"] = out_path
+        elif expanded_path and answer.get("path") and os.path.exists(str(answer["path"])):
+            try:
+                os.chmod(str(answer["path"]), 0o600)
+            except OSError:
+                pass
         return answer
 
     def resize(
@@ -1993,6 +3106,7 @@ class SearchClient:
         mobile: Optional[bool] = None,
         *,
         remember: bool = True,
+        cancel_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         req = self._with_tab(
             {
@@ -2005,7 +3119,7 @@ class SearchClient:
         )
         if mobile is not None:
             req["mobile"] = bool(mobile)
-        return self.ask(req)
+        return self.ask(req, cancel_key=cancel_key)
 
     def dialog(
         self,
@@ -2014,13 +3128,14 @@ class SearchClient:
         text: Optional[str] = None,
         *,
         accept: Optional[bool] = None,
+        cancel_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         if action is None and accept is None and text is None:
-            return self.ask(self._with_tab({"do": "a.dialogs"}, tab_id))
+            return self.ask(self._with_tab({"do": "a.dialogs"}, tab_id), cancel_key=cancel_key)
         if action is not None:
             act = str(action).strip().lower()
             if act in ("list", "get", "read"):
-                return self.ask(self._with_tab({"do": "a.dialogs"}, tab_id))
+                return self.ask(self._with_tab({"do": "a.dialogs"}, tab_id), cancel_key=cancel_key)
             if act in ("dismiss", "cancel", "reject", "no", "false"):
                 accept_flag = False
             elif act in ("accept", "ok", "yes", "true"):
@@ -2032,7 +3147,7 @@ class SearchClient:
         req = self._with_tab({"do": "a.dialog", "accept": accept_flag}, tab_id)
         if text is not None:
             req["text"] = str(text)
-        return self.ask(req)
+        return self.ask(req, cancel_key=cancel_key)
 
     def upload(
         self,
@@ -2041,7 +3156,11 @@ class SearchClient:
         ref: Optional[str] = None,
         selector: Optional[str] = None,
         *,
+        match: Optional[str] = None,
+        role: Optional[str] = None,
         coordinate: Optional[Sequence[float]] = None,
+        norm: Optional[Sequence[float]] = None,
+        cancel_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         files = encode_upload_files(paths)
         req = self._with_tab({"do": "a.upload", "files": files}, tab_id)
@@ -2049,9 +3168,12 @@ class SearchClient:
             req["ref"] = ref
         if selector:
             req["selector"] = selector
-        if coordinate is not None:
+        self._apply_semantic(req, match=match, role=role)
+        if norm is not None:
+            req["norm"] = _parse_norm_xy(norm, "norm")
+        elif coordinate is not None:
             req["x"], req["y"] = _parse_xy(coordinate, "coordinate")
-        return self.ask(req)
+        return self.ask(req, cancel_key=cancel_key)
 
     def tab(
         self,
@@ -2082,7 +3204,7 @@ class SearchClient:
             seconds=seconds,
         )
 
-    # MARK: - Batch Orchestration
+    # MARK: - Batch Orchestration (Single-Socket v2 + Legacy Fallback)
 
     def _postprocess_step_reply(
         self,
@@ -2094,15 +3216,19 @@ class SearchClient:
             return reply
         verb = norm["_verb"]
         meta = norm["_meta"]
-        tid = norm.get("id") or active_tab
+        tid = norm.get("id") or reply.get("tab") or active_tab
 
         if verb == "read":
             is_diff = bool(meta.get("diff"))
             is_scoped = (norm.get("ref") is not None) or (norm.get("selector") is not None)
+            eff_vp = bool(meta.get("viewport_only") or meta.get("compact"))
+            eff_filter = str(norm.get("filter") or "interactive")
             return self._postprocess_read(
                 reply,
                 tid,
-                viewport_only=bool(meta.get("viewport_only")),
+                filter_name=eff_filter,
+                viewport_only=eff_vp,
+                selector=str(norm.get("selector") or ""),
                 diff=is_diff,
                 seed=bool(not is_diff and not is_scoped and tid is not None),
                 scoped=is_scoped,
@@ -2123,12 +3249,17 @@ class SearchClient:
                 limit=int(meta.get("limit") or 100),
             )
             return {"since": reply.get("since"), "requests": reqs, "count": len(reqs), "text": rendered}
-        if verb == "shot":
+        if verb in ("shot", "capture"):
+            import base64
+
             out = dict(reply)
-            if meta.get("path") and out.get("jpeg"):
-                out["path"] = _write_private_bytes(meta["path"], base64.b64decode(out["jpeg"]))
+            raw_b64, _ = _extract_image_b64(out)
+            if meta.get("path") and raw_b64 and not (out.get("path") and os.path.exists(str(out["path"]))):
+                out["path"] = _write_private_bytes(meta["path"], base64.b64decode(raw_b64))
                 if meta.get("inline") is False:
+                    out.pop("webp", None)
                     out.pop("jpeg", None)
+                    out.pop("data", None)
             return out
         if verb == "js" and meta.get("max_chars") is not None:
             out = dict(reply)
@@ -2151,6 +3282,28 @@ class SearchClient:
             self._invalidate_if_navigated(tid, reply)
         return reply
 
+    @staticmethod
+    def _needs_legacy_batch_fallback(
+        normalized: List[Dict[str, Any]],
+        raw_results: List[Dict[str, Any]],
+    ) -> Optional[str]:
+        """Detect legacy Search servers lacking native `a.sleep` or `a.open` carry-over in `a.batch`."""
+        for idx, rep in enumerate(raw_results):
+            if idx >= len(normalized):
+                break
+            err = str(rep.get("error") or "")
+            if not err:
+                continue
+            verb = normalized[idx]["_verb"]
+            if verb == "sleep" and ("not a step" in err or "unknown command" in err):
+                return "sleep"
+            if idx > 0 and err.startswith("no tab") and any(
+                normalized[k]["_verb"] == "open" and "error" not in raw_results[k] and raw_results[k].get("id")
+                for k in range(idx)
+            ):
+                return "open_carryover"
+        return None
+
     def execute_batch(
         self,
         steps: Sequence[Dict[str, Any]],
@@ -2159,20 +3312,32 @@ class SearchClient:
         stop_on_error: bool = True,
         timeout: Optional[float] = None,
         settle: Optional[bool] = None,
+        *,
+        observe: Optional[str] = None,
+        auto_close: Optional[bool] = None,
+        step_seconds: Optional[float] = None,
+        cancel_key: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Execute a multi-step sequence with tab-ID carry-over and batch coalescing.
+        """Execute a multi-step sequence in ONE native `a.batch` socket call (with legacy fallback).
 
         - Validates and normalizes every step upfront.
-        - Coalesces contiguous native `a.*` steps into a single `a.batch` socket call.
-        - Splits around `open` (to propagate its newly created tab ID into later steps),
-          local `sleep`, and `close`.
-        - When step 0 is `open` and the final step is `close`, guarantees the opened
-          tab is closed in a `finally` block even on mid-batch errors.
-        - `output`: `"compact"` (default), `"last"`, `"all"`, or `"errors"`.
-        - `settle`: optional bool propagated to `click`/`type`/`key`/`drag` steps that
-          did not explicitly set `"settle"` (default `None` preserves server settling).
+        - Coalesces `[open, ..., sleep, ..., close]` into a single `a.batch` request.
+        - Transparently falls back to client-side chunking on legacy Search servers that
+          lack `a.sleep` or `a.open` tab-ID carry-over inside `a.batch`.
+        - Automatically converts step 0 `navigate(url)` into `open(url)` if `active_tab` is None
+          and Search refuses with `no tab` under access < "Your tabs too".
+        - Guarantees ephemeral tab cleanup in `finally` on mid-batch error/abort.
+        - Preserves `shot`/`capture` images in `result["images"]` and emits `tabId` header
+          when an `open` step leaves a new tab open with `output="last"`.
         """
         batch_settle = _parse_optional_bool(settle, "settle")
+        batch_obs = _parse_observe(observe)
+        auto_close_flag = _parse_optional_bool(auto_close, "auto_close")
+        step_secs_val = (
+            _parse_finite_float(step_seconds, "step_seconds", min_value=0.1)
+            if step_seconds is not None
+            else None
+        )
         if output not in ("compact", "last", "all", "errors"):
             raise Refused(f"batch: invalid output mode “{output}” (expected compact|last|all|errors)")
         if not steps:
@@ -2183,140 +3348,284 @@ class SearchClient:
             for norm in normalized:
                 if norm["_verb"] in SETTLE_VERBS and "settle" not in norm:
                     norm["settle"] = batch_settle
+
         active_tab = self._resolve_tab(tab_id, remember=bool(tab_id))
         batch_timeout = (BATCH_TIMEOUT + PATIENCE) if timeout is None else float(timeout)
 
-        # Guarantee cleanup when batch pattern is [open, ..., close]
+        # Guarantee cleanup when batch pattern is [open, ..., close] OR auto_close=True with open
         trailing_auto_close = (
-            len(normalized) >= 2
-            and normalized[0]["_verb"] == "open"
-            and normalized[-1]["_verb"] == "close"
-            and "id" not in normalized[-1]
+            (
+                len(normalized) >= 2
+                and normalized[0]["_verb"] == "open"
+                and normalized[-1]["_verb"] == "close"
+                and "id" not in normalized[-1]
+            )
+            or (bool(auto_close_flag) and normalized[0]["_verb"] == "open")
         )
         opened_ephemeral_id: Optional[str] = None
         ephemeral_closed = False
-
-        # Recorded tuples: (step_index, norm_step, reply_dict)
+        newly_opened_id: Optional[str] = None
+        top_observation: Any = None
         executed: List[Tuple[int, Dict[str, Any], Dict[str, Any]]] = []
         stopped: Optional[int] = None
 
-        def _flush_chunk(chunk: List[Tuple[int, Dict[str, Any]]]) -> bool:
-            """Execute a contiguous slice of native steps. Returns False if stopped."""
+        def _record_tab_effects(idx: int, norm: Dict[str, Any], rep: Dict[str, Any]) -> None:
+            nonlocal active_tab, opened_ephemeral_id, ephemeral_closed, newly_opened_id
+            verb = norm["_verb"]
+            if "error" in rep:
+                return
+            if verb == "open":
+                new_id = rep.get("id")
+                if new_id:
+                    active_tab = new_id
+                    newly_opened_id = new_id
+                    self.snapshots.invalidate(new_id)
+                    if idx == 0 and trailing_auto_close:
+                        opened_ephemeral_id = new_id
+                    else:
+                        self.current_tab = new_id
+            elif verb == "close":
+                closed_id = rep.get("closed") or norm.get("id") or active_tab
+                if closed_id:
+                    self.snapshots.invalidate(str(closed_id))
+                    if opened_ephemeral_id and (
+                        str(closed_id) == opened_ephemeral_id
+                        or opened_ephemeral_id.startswith(str(closed_id))
+                    ):
+                        ephemeral_closed = True
+                    if newly_opened_id and (
+                        str(closed_id) == newly_opened_id
+                        or newly_opened_id.startswith(str(closed_id))
+                    ):
+                        newly_opened_id = None
+                    if active_tab and (
+                        str(closed_id) == active_tab or active_tab.startswith(str(closed_id))
+                    ):
+                        active_tab = None
+                    with self._lock:
+                        if self._current_tab and (
+                            str(closed_id) == self._current_tab
+                            or self._current_tab.startswith(str(closed_id))
+                        ):
+                            self._current_tab = None
+
+        def _run_chunked_fallback(start_idx: int) -> None:
+            """Client-side chunked execution for legacy Search servers (e.g. no a.sleep or no open carry-over)."""
             nonlocal stopped, active_tab
-            if not chunk:
-                return True
-            if len(chunk) == 1:
-                idx, norm = chunk[0]
-                wire = _strip_internal(norm)
-                if "id" not in wire and active_tab:
-                    wire["id"] = active_tab
-                reply = self.ask(wire, timeout=batch_timeout, check_ok=False)
-                reply = self._postprocess_step_reply(norm, reply, active_tab)
-                executed.append((idx, norm, reply))
-                if "error" in reply and stop_on_error:
-                    stopped = idx
+
+            def _flush_chunk(chunk: List[Tuple[int, Dict[str, Any]]]) -> bool:
+                nonlocal stopped, active_tab
+                if not chunk:
+                    return True
+                if len(chunk) == 1:
+                    c_idx, c_norm = chunk[0]
+                    wire = _strip_internal(c_norm)
+                    if "id" not in wire and active_tab:
+                        wire["id"] = active_tab
+                    rep = self.ask(wire, timeout=batch_timeout, check_ok=False, cancel_key=cancel_key)
+                    rep = self._postprocess_step_reply(c_norm, rep, active_tab)
+                    executed.append((c_idx, c_norm, rep))
+                    _record_tab_effects(c_idx, c_norm, rep)
+                    if "error" in rep and not rep.get("skipped") and stop_on_error:
+                        stopped = c_idx
+                        return False
+                    return True
+
+                wire_steps = [_strip_internal(n) for _, n in chunk]
+                req: Dict[str, Any] = {
+                    "do": "a.batch",
+                    "steps": wire_steps,
+                    "keepGoing": not stop_on_error,
+                    "stopOnError": stop_on_error,
+                }
+                if active_tab:
+                    req["id"] = active_tab
+                rep = self.ask(req, timeout=batch_timeout, check_ok=False, cancel_key=cancel_key)
+                if "error" in rep and "results" not in rep:
+                    f_idx, f_norm = chunk[0]
+                    executed.append((f_idx, f_norm, {"error": rep["error"]}))
+                    if stop_on_error:
+                        stopped = f_idx
+                        return False
+                    return True
+                raw_res = rep.get("results") or []
+                for pos, (c_idx, c_norm) in enumerate(chunk):
+                    if pos >= len(raw_res):
+                        break
+                    s_rep = self._postprocess_step_reply(c_norm, raw_res[pos], active_tab)
+                    executed.append((c_idx, c_norm, s_rep))
+                    _record_tab_effects(c_idx, c_norm, s_rep)
+                    if "error" in s_rep and not s_rep.get("skipped") and stop_on_error:
+                        stopped = c_idx
+                        return False
+                if "stopped" in rep and stop_on_error:
+                    rel = int(rep["stopped"])
+                    stopped = chunk[rel][0] if 0 <= rel < len(chunk) else chunk[-1][0]
                     return False
                 return True
 
-            wire_steps = [_strip_internal(norm) for _, norm in chunk]
-            req: Dict[str, Any] = {
-                "do": "a.batch",
-                "steps": wire_steps,
-                "keepGoing": not stop_on_error,
-            }
-            if active_tab:
-                req["id"] = active_tab
-            reply = self.ask(req, timeout=batch_timeout, check_ok=False)
-            if "error" in reply and "results" not in reply:
-                first_idx, first_norm = chunk[0]
-                executed.append((first_idx, first_norm, {"error": reply["error"]}))
-                if stop_on_error:
-                    stopped = first_idx
-                    return False
-                return True
-
-            raw_results = reply.get("results") or []
-            for pos, (idx, norm) in enumerate(chunk):
-                if pos >= len(raw_results):
-                    break
-                step_rep = self._postprocess_step_reply(norm, raw_results[pos], active_tab)
-                executed.append((idx, norm, step_rep))
-                if "error" in step_rep and stop_on_error:
-                    stopped = idx
-                    return False
-            if "stopped" in reply and stop_on_error:
-                rel = int(reply["stopped"])
-                stopped = chunk[rel][0] if 0 <= rel < len(chunk) else chunk[-1][0]
-                return False
-            return True
-
-        chunk: List[Tuple[int, Dict[str, Any]]] = []
-        try:
-            for idx, norm in enumerate(normalized):
+            chunk: List[Tuple[int, Dict[str, Any]]] = []
+            for idx in range(start_idx, len(normalized)):
+                norm = normalized[idx]
                 verb = norm["_verb"]
-
                 if verb == "sleep":
                     if not _flush_chunk(chunk):
-                        break
+                        return
                     chunk = []
                     time.sleep(norm["seconds"])
                     executed.append((idx, norm, {"ok": True, "slept": norm["seconds"]}))
                     continue
-
                 if verb == "open":
                     if not _flush_chunk(chunk):
-                        break
+                        return
                     chunk = []
                     wire = _strip_internal(norm)
-                    reply = self.ask(wire, timeout=batch_timeout, check_ok=False)
-                    executed.append((idx, norm, reply))
-                    if "error" in reply:
-                        if stop_on_error:
-                            stopped = idx
-                            break
-                        continue
-                    new_id = reply.get("id")
-                    if new_id:
-                        active_tab = new_id
-                        self.snapshots.invalidate(new_id)
-                        if idx == 0 and trailing_auto_close:
-                            opened_ephemeral_id = new_id
-                        else:
-                            self.current_tab = new_id
+                    rep = self.ask(wire, timeout=batch_timeout, check_ok=False, cancel_key=cancel_key)
+                    executed.append((idx, norm, rep))
+                    _record_tab_effects(idx, norm, rep)
+                    if "error" in rep and stop_on_error:
+                        stopped = idx
+                        return
                     continue
-
                 if verb == "close":
                     if not _flush_chunk(chunk):
-                        break
+                        return
                     chunk = []
                     wire = _strip_internal(norm)
                     target = wire.get("id") or active_tab
                     if not target:
-                        reply = {"error": "which tab? no active tab to close"}
+                        rep = {"error": "which tab? no active tab to close"}
                     else:
                         wire["id"] = target
-                        reply = self.ask(wire, timeout=batch_timeout, check_ok=False)
-                    executed.append((idx, norm, reply))
-                    if "error" in reply:
-                        if stop_on_error:
-                            stopped = idx
-                            break
-                        continue
-                    self.snapshots.invalidate(target)
-                    if target == opened_ephemeral_id:
-                        ephemeral_closed = True
-                    if target == active_tab:
-                        active_tab = None
-                    with self._lock:
-                        if self._current_tab == target:
-                            self._current_tab = None
+                        rep = self.ask(wire, timeout=batch_timeout, check_ok=False, cancel_key=cancel_key)
+                    executed.append((idx, norm, rep))
+                    _record_tab_effects(idx, norm, rep)
+                    if "error" in rep and stop_on_error:
+                        stopped = idx
+                        return
                     continue
-
-                # Contiguous native a.* step
                 chunk.append((idx, norm))
-
             if stopped is None and chunk:
                 _flush_chunk(chunk)
+
+        try:
+            # Fast single-step dispatch when there is 1 plain native step (no batch-only options).
+            if (
+                len(normalized) == 1
+                and batch_obs is None
+                and not auto_close_flag
+                and step_secs_val is None
+                and not normalized[0].get("optional")
+            ):
+                norm0 = normalized[0]
+                if norm0["_verb"] == "sleep":
+                    time.sleep(norm0["seconds"])
+                    executed.append((0, norm0, {"ok": True, "slept": norm0["seconds"]}))
+                else:
+                    wire0 = _strip_internal(norm0)
+                    if "id" not in wire0 and active_tab and norm0["_verb"] != "open":
+                        wire0["id"] = active_tab
+                    rep0 = self.ask(wire0, timeout=batch_timeout, check_ok=False, cancel_key=cancel_key)
+                    # Auto-open fallback if step 0 is navigate(url) with no active tab under < .yours
+                    if (
+                        norm0["_verb"] == "navigate"
+                        and active_tab is None
+                        and "id" not in wire0
+                        and str(rep0.get("error") or "").startswith("no tab")
+                        and str(wire0.get("url") or "") not in ("back", "forward", "reload", "hard", "empty")
+                    ):
+                        open_wire = dict(wire0)
+                        open_wire["do"] = "a.open"
+                        rep0 = self.ask(open_wire, timeout=batch_timeout, check_ok=False, cancel_key=cancel_key)
+                        norm0 = dict(norm0, _verb="open", do="a.open")
+                    rep0 = self._postprocess_step_reply(norm0, rep0, active_tab)
+                    executed.append((0, norm0, rep0))
+                    _record_tab_effects(0, norm0, rep0)
+                    if "error" in rep0 and stop_on_error:
+                        stopped = 0
+            else:
+                # Single-socket native `a.batch` v2 fast path!
+                wire_steps = [_strip_internal(n) for n in normalized]
+                req: Dict[str, Any] = {
+                    "do": "a.batch",
+                    "steps": wire_steps,
+                    "keepGoing": not stop_on_error,
+                    "stopOnError": stop_on_error,
+                }
+                if active_tab:
+                    req["id"] = active_tab
+                if batch_settle is not None:
+                    req["settle"] = batch_settle
+                if batch_obs is not None:
+                    req["observe"] = batch_obs
+                if auto_close_flag:
+                    req["autoClose"] = True
+                if step_secs_val is not None:
+                    req["stepSeconds"] = step_secs_val
+
+                reply = self.ask(req, timeout=batch_timeout, check_ok=False, cancel_key=cancel_key)
+
+                # Step 0 navigate auto-open fallback when access < "Your tabs too" and no active tab
+                raw_results = reply.get("results") if isinstance(reply.get("results"), list) else None
+                if (
+                    raw_results
+                    and len(raw_results) >= 1
+                    and normalized[0]["_verb"] == "navigate"
+                    and active_tab is None
+                    and "id" not in normalized[0]
+                    and str(raw_results[0].get("error") or "").startswith("no tab")
+                    and str(normalized[0].get("url") or "") not in ("back", "forward", "reload", "hard", "empty")
+                ):
+                    normalized[0] = dict(normalized[0], _verb="open", do="a.open")
+                    req["steps"] = [_strip_internal(n) for n in normalized]
+                    reply = self.ask(req, timeout=batch_timeout, check_ok=False, cancel_key=cancel_key)
+                    raw_results = reply.get("results") if isinstance(reply.get("results"), list) else None
+
+                if "error" in reply and raw_results is None:
+                    executed.append((0, normalized[0], {"error": reply["error"]}))
+                    if stop_on_error:
+                        stopped = 0
+                else:
+                    raw_results = raw_results or []
+                    fallback_reason = self._needs_legacy_batch_fallback(normalized, raw_results)
+                    if fallback_reason is not None:
+                        # Preserve already-succeeded prefix steps (e.g. step 0 a.open), then run rest chunked!
+                        resume_at = 0
+                        for pos, s_rep in enumerate(raw_results):
+                            if pos >= len(normalized):
+                                break
+                            if "error" in s_rep:
+                                resume_at = pos
+                                break
+                            norm_i = normalized[pos]
+                            proc = self._postprocess_step_reply(norm_i, s_rep, active_tab)
+                            executed.append((pos, norm_i, proc))
+                            _record_tab_effects(pos, norm_i, proc)
+                            resume_at = pos + 1
+                        _run_chunked_fallback(resume_at)
+                    else:
+                        for pos, norm_i in enumerate(normalized):
+                            if pos >= len(raw_results):
+                                break
+                            s_rep = self._postprocess_step_reply(norm_i, raw_results[pos], active_tab)
+                            executed.append((pos, norm_i, s_rep))
+                            _record_tab_effects(pos, norm_i, s_rep)
+                            if "error" in s_rep and not s_rep.get("skipped") and stop_on_error:
+                                stopped = pos
+                                break
+                        if stopped is None and "stopped" in reply and stop_on_error:
+                            stopped = int(reply["stopped"])
+                        if "observation" in reply:
+                            top_observation = reply["observation"]
+                        if auto_close_flag and opened_ephemeral_id:
+                            # v2 Agent.swift always sets top-level "ok" and runs closeOpenedBenchTabs() on autoClose;
+                            # mock_server sets "autoClosed". Legacy servers set neither and fall through to finally:.
+                            if reply.get("closed") or reply.get("autoClosed") or ("ok" in reply):
+                                ephemeral_closed = True
+                                if active_tab == opened_ephemeral_id:
+                                    active_tab = None
+                                if newly_opened_id == opened_ephemeral_id:
+                                    newly_opened_id = None
         finally:
             if opened_ephemeral_id and not ephemeral_closed:
                 try:
@@ -2326,11 +3635,53 @@ class SearchClient:
                 self.snapshots.invalidate(opened_ephemeral_id)
                 if active_tab == opened_ephemeral_id:
                     active_tab = None
+                if newly_opened_id == opened_ephemeral_id:
+                    newly_opened_id = None
 
-        # Format results according to `output` mode
-        rendered_results, rendered_text = self._render_batch_output(executed, output, stopped)
-        return {
-            "ok": stopped is None and not any("error" in r for _, _, r in executed),
+        # Collect any captured screenshots/SoM frames so MCP callers never lose images!
+        images: List[Dict[str, Any]] = []
+        for idx, norm, rep in executed:
+            if norm["_verb"] in ("shot", "capture") and "error" not in rep:
+                raw_b64, fmt = _extract_image_b64(rep)
+                if raw_b64 or rep.get("path"):
+                    images.append({
+                        "step": idx + 1,
+                        "verb": norm["_verb"],
+                        "jpeg": raw_b64,
+                        "format": fmt,
+                        "path": rep.get("path"),
+                        "width": rep.get("width"),
+                        "height": rep.get("height"),
+                        "pageWidth": rep.get("pageWidth", rep.get("width")),
+                        "pageHeight": rep.get("pageHeight", rep.get("height")),
+                        "inline": norm["_meta"].get("inline"),
+                    })
+        if isinstance(top_observation, dict):
+            obs_b64, obs_fmt = _extract_image_b64(top_observation)
+            if obs_b64 or top_observation.get("path"):
+                images.append({
+                    "step": len(executed),
+                    "verb": "observe",
+                    "jpeg": obs_b64,
+                    "format": obs_fmt,
+                    "path": top_observation.get("path"),
+                    "width": top_observation.get("width"),
+                    "height": top_observation.get("height"),
+                    "pageWidth": top_observation.get("pageWidth", top_observation.get("width")),
+                    "pageHeight": top_observation.get("pageHeight", top_observation.get("height")),
+                    "inline": None,
+                })
+
+        rendered_results, rendered_text = self._render_batch_output(
+            executed,
+            output,
+            stopped,
+            newly_opened_id=newly_opened_id,
+            observation=top_observation,
+        )
+        has_hard_error = any("error" in r and not r.get("skipped") for _, _, r in executed)
+        out_dict: Dict[str, Any] = {
+            "ok": stopped is None and not has_hard_error,
             "tab_id": active_tab,
             "steps": len(normalized),
             "completed": len(executed),
@@ -2338,12 +3689,20 @@ class SearchClient:
             "results": rendered_results,
             "text": rendered_text,
         }
+        if images:
+            out_dict["images"] = images
+        if top_observation is not None:
+            out_dict["observation"] = top_observation
+        return out_dict
 
     def _render_batch_output(
         self,
         executed: List[Tuple[int, Dict[str, Any], Dict[str, Any]]],
         output: str,
         stopped: Optional[int],
+        *,
+        newly_opened_id: Optional[str] = None,
+        observation: Any = None,
     ) -> Tuple[List[Dict[str, Any]], str]:
         if not executed:
             return [], ""
@@ -2355,13 +3714,22 @@ class SearchClient:
         if output == "last":
             idx, norm, rep = executed[-1]
             verb = norm["_verb"]
-            text = rep.get("text") if verb in ("console", "network") and "text" in rep else format_answer(verb, rep, compact=False)
-            # Surface any dialogs/opened tabs from earlier steps so nothing is silently dropped
+            text = (
+                rep.get("text")
+                if verb in ("console", "network") and "text" in rep
+                else format_answer(verb, rep, compact=(verb == "close"))
+            )
+            if newly_opened_id and verb != "open" and f"tabId: {newly_opened_id}" not in text:
+                text = f"tabId: {newly_opened_id}\n{text}" if text else f"tabId: {newly_opened_id}"
             earlier_extra: List[str] = []
             for _, _, prev_rep in executed[:-1]:
                 earlier_extra.extend(_format_decorations(prev_rep))
             if earlier_extra:
                 text = text + "\n" + "\n".join(earlier_extra)
+            if observation is not None:
+                obs_str = format_observation(observation)
+                if obs_str:
+                    text = f"{text}\n{obs_str}" if text else obs_str
             if stopped is not None:
                 text += f"\nstopped at step {stopped + 1}"
             entries.append({"step": idx + 1, "do": verb, "result": rep, "text": text})
@@ -2369,11 +3737,11 @@ class SearchClient:
 
         for idx, norm, rep in executed:
             verb = norm["_verb"]
-            is_err = "error" in rep
+            is_err = "error" in rep and not rep.get("skipped")
             if output == "errors" and not is_err:
                 continue
 
-            use_compact = output == "compact" and idx != last_idx and not is_err
+            use_compact = output == "compact" and (idx != last_idx or verb == "close") and not is_err
             if verb in ("console", "network") and "text" in rep and not is_err:
                 step_text = str(rep["text"])
             else:
@@ -2384,8 +3752,17 @@ class SearchClient:
             lines.append(f"{idx + 1}. {verb}: {step_text}")
 
         if output == "errors" and not lines:
-            return [], f"ok ({len(executed)} steps, 0 errors)"
+            out_txt = f"ok ({len(executed)} steps, 0 errors)"
+            if observation is not None:
+                obs_str = format_observation(observation)
+                if obs_str:
+                    out_txt += f"\n{obs_str}"
+            return [], out_txt
 
+        if observation is not None:
+            obs_str = format_observation(observation)
+            if obs_str:
+                lines.append(obs_str)
         if stopped is not None:
             lines.append(f"stopped at step {stopped + 1}")
         return entries, "\n".join(lines)
@@ -2408,13 +3785,19 @@ class SearchClient:
         max_items: Optional[int],
         max_chars: Optional[int],
         viewport_only: bool,
+        coords: Optional[bool],
+        compact: bool,
         timeout: Optional[float],
         width: Optional[float],
         height: Optional[float],
         scale: Optional[float],
         quality: Optional[float],
+        max_dim: Optional[int],
+        format: Optional[str],
+        annotate: bool,
         path: Optional[str],
         remember_if_kept: bool,
+        cancel_key: Optional[str],
     ) -> Dict[str, Any]:
         should_remember = bool(keep_open and remember_if_kept)
         opened = self.open(
@@ -2426,6 +3809,7 @@ class SearchClient:
             width=width,
             height=height,
             remember=should_remember,
+            cancel_key=cancel_key,
         )
         tid = opened.get("id")
         if not tid:
@@ -2441,11 +3825,14 @@ class SearchClient:
                         selector=wait.get("selector"),
                         text=wait.get("text"),
                         idle=bool(wait.get("idle")),
+                        gone=bool(wait.get("gone")),
+                        url=wait.get("url"),
                         seconds=wait.get("seconds"),
                         remember=should_remember,
+                        cancel_key=cancel_key,
                     )
                 elif isinstance(wait, str):
-                    self.wait_for(tab_id=tid, selector=wait, remember=should_remember)
+                    self.wait_for(tab_id=tid, selector=wait, remember=should_remember, cancel_key=cancel_key)
                 elif isinstance(wait, (int, float)):
                     secs = _parse_finite_float(wait, "wait", min_value=0.0)
                     time.sleep(min(MAX_SLEEP_SECONDS, secs))
@@ -2465,6 +3852,9 @@ class SearchClient:
             if opened.get("timeout"):
                 result["timeout"] = True
 
+            # Seed diff cache whenever tab is kept open (even in parallel multi-URL browse!).
+            should_seed_kept = bool(keep_open and not ref and not selector)
+
             if mode == "read":
                 r = self.read(
                     tab_id=tid,
@@ -2473,15 +3863,26 @@ class SearchClient:
                     selector=selector,
                     max_items=max_items,
                     viewport_only=viewport_only,
+                    coords=coords,
+                    compact=compact,
                     remember=should_remember,
+                    seed_cache=should_seed_kept,
+                    cancel_key=cancel_key,
                 )
                 page_text = truncate_text(r.get("page", ""), max_chars)
                 result["page"] = page_text
                 result["count"] = r.get("count", 0)
                 result["text"] = page_text
 
-            elif mode == "text":
-                r = self.text(tab_id=tid, max_chars=max_chars, ref=ref, remember=should_remember)
+            elif mode in ("text", "reader"):
+                r = self.text(
+                    tab_id=tid,
+                    max_chars=max_chars,
+                    ref=ref,
+                    mode="reader" if mode == "reader" else None,
+                    remember=should_remember,
+                    cancel_key=cancel_key,
+                )
                 result["title"] = r.get("title") or result["title"]
                 result["url"] = r.get("url") or result["url"]
                 body = truncate_text(r.get("text", ""), max_chars)
@@ -2492,12 +3893,13 @@ class SearchClient:
             elif mode == "js":
                 if not js:
                     raise Refused("browse(mode='js') requires 'js' code")
-                r = self.js(js, tab_id=tid, max_chars=max_chars, remember=should_remember)
+                r = self.js(js, tab_id=tid, max_chars=max_chars, remember=should_remember, cancel_key=cancel_key)
                 result["value"] = r.get("value")
                 result["text"] = format_answer("js", r)
 
             elif mode == "audit":
-                # Run read + console + network concurrently across 3 threads
+                from concurrent.futures import ThreadPoolExecutor
+
                 with ThreadPoolExecutor(max_workers=3) as pool:
                     fut_read = pool.submit(
                         self.read,
@@ -2507,13 +3909,27 @@ class SearchClient:
                         selector=selector,
                         max_items=max_items,
                         viewport_only=viewport_only,
+                        coords=coords,
+                        compact=compact,
                         remember=should_remember,
+                        seed_cache=should_seed_kept,
+                        cancel_key=cancel_key,
                     )
                     fut_console = pool.submit(
-                        self.console, tab_id=tid, only_errors=True, limit=50, remember=should_remember
+                        self.console,
+                        tab_id=tid,
+                        only_errors=True,
+                        limit=50,
+                        remember=should_remember,
+                        cancel_key=cancel_key,
                     )
                     fut_network = pool.submit(
-                        self.network, tab_id=tid, failed_only=True, limit=50, remember=should_remember
+                        self.network,
+                        tab_id=tid,
+                        failed_only=True,
+                        limit=50,
+                        remember=should_remember,
+                        cancel_key=cancel_key,
                     )
                     r_read = fut_read.result()
                     r_console = fut_console.result()
@@ -2539,13 +3955,36 @@ class SearchClient:
                     path=path,
                     ref=ref,
                     selector=selector,
+                    format=format,
+                    max_dim=max_dim,
+                    annotate=annotate,
                     remember=should_remember,
+                    cancel_key=cancel_key,
                 )
                 result["shot"] = r
                 result["text"] = format_answer("shot", r)
 
+            elif mode == "capture":
+                r = self.capture(
+                    tab_id=tid,
+                    annotate=True if annotate is None else bool(annotate),
+                    scale=0.5 if scale is None else scale,
+                    quality=0.7 if quality is None else quality,
+                    max_dim=1280 if max_dim is None else max_dim,
+                    viewport_only=viewport_only,
+                    coords=False if coords is None else bool(coords),
+                    path=path,
+                    format=format,
+                    remember=should_remember,
+                    cancel_key=cancel_key,
+                )
+                result["capture"] = r
+                result["shot"] = r
+                result["page"] = truncate_text(r.get("page", ""), max_chars)
+                result["text"] = format_answer("capture", r)
+
             else:
-                raise Refused(f"browse: unknown mode “{mode}” (expected read|text|js|audit|shot)")
+                raise Refused(f"browse: unknown mode “{mode}” (expected read|text|reader|js|audit|shot|capture)")
 
             return result
         finally:
@@ -2575,21 +4014,27 @@ class SearchClient:
         *,
         ref: Optional[str] = None,
         selector: Optional[str] = None,
+        coords: Optional[bool] = None,
+        compact: bool = False,
         width: Optional[float] = None,
         height: Optional[float] = None,
         scale: Optional[float] = None,
         quality: Optional[float] = None,
+        max_dim: Optional[int] = None,
+        format: Optional[str] = None,
+        annotate: bool = False,
         path: Optional[str] = None,
+        cancel_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         """One-shot or parallel multi-URL open -> wait -> extract -> auto-close.
 
-        Modes: `"read"`, `"text"`, `"js"`, `"audit"` (concurrent read+console+network), `"shot"`.
+        Modes: `"read"`, `"text"`, `"reader"`, `"js"`, `"audit"`, `"shot"`, `"capture"`.
         When `urls` is provided, runs up to `min(workers, MAX_PARALLEL_WORKERS, len(urls))`
         tabs concurrently (up to 12; default `workers=6`), preserving input order and isolating
         per-URL errors.
         """
-        if mode not in ("read", "text", "js", "audit", "shot", "screenshot"):
-            raise Refused(f"browse: unknown mode “{mode}” (expected read|text|js|audit|shot)")
+        if mode not in ("read", "text", "reader", "js", "audit", "shot", "screenshot", "capture"):
+            raise Refused(f"browse: unknown mode “{mode}” (expected read|text|reader|js|audit|shot|capture)")
         if mode == "js" and not js:
             raise Refused("browse(mode='js') requires 'js' code")
         if selector is not None:
@@ -2609,6 +4054,8 @@ class SearchClient:
                 raise Refused("browse wait must be a dict, selector string, or finite seconds")
 
         if urls is not None:
+            from concurrent.futures import ThreadPoolExecutor
+
             if isinstance(urls, (str, bytes)) or not isinstance(urls, Iterable):
                 raise Refused("urls must be a list of URL strings")
             url_list = [str(u) for u in urls if u]
@@ -2635,13 +4082,19 @@ class SearchClient:
                         max_items=max_items,
                         max_chars=max_chars,
                         viewport_only=viewport_only,
+                        coords=coords,
+                        compact=compact,
                         timeout=timeout,
                         width=width,
                         height=height,
                         scale=scale,
                         quality=quality,
+                        max_dim=max_dim,
+                        format=format,
+                        annotate=annotate,
                         path=None,
                         remember_if_kept=False,
+                        cancel_key=cancel_key,
                     )
                 except Exception as exc:
                     results[index] = {
@@ -2687,11 +4140,17 @@ class SearchClient:
             max_items=max_items,
             max_chars=max_chars,
             viewport_only=viewport_only,
+            coords=coords,
+            compact=compact,
             timeout=timeout,
             width=width,
             height=height,
             scale=scale,
             quality=quality,
+            max_dim=max_dim,
+            format=format,
+            annotate=annotate,
             path=path,
             remember_if_kept=True,
+            cancel_key=cancel_key,
         )

@@ -763,7 +763,7 @@ struct ContentView: View {
             .shadow(color: .black.opacity(0.10), radius: 18, y: 6)
     }
 
-    /// Claude's access, as the settings file had it at launch, higher than
+    /// AI agents' access, as the settings file had it at launch, higher than
     /// Settings left it — a build signed another way can't read the mark the
     /// last one left, or something other than you wrote the file. Held where
     /// Settings put it until you say (see Preferences.claude).
@@ -772,7 +772,7 @@ struct ContentView: View {
             Image(systemName: "sparkle")
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(Palette.muted)
-            Text("Let Claude use Search — “\(level.title)”? It was set outside Settings")
+            Text("Let AI agents use Search — “\(level.title)”? It was set outside Settings")
                 .font(.system(size: 12.5))
                 .foregroundStyle(Palette.ink)
                 .lineLimit(1)
