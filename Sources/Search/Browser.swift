@@ -1764,6 +1764,7 @@ final class Browser: NSObject, ObservableObject {
         // the row.
         if tab.place != .loose, !tab.isBlank {
             pinnedWaking.remove(tab.id)
+            Agent.clearWarm(tab.id)
             tab.rest()
             // Put down from its cross or the middle button while another
             // tab is on screen, it leaves that one where it is.
@@ -1790,6 +1791,7 @@ final class Browser: NSObject, ObservableObject {
             } else {
                 let fresh = Tab()
                 remember(tab, at: 0)
+                Bench.shared.forget(tab)
                 tab.close()
                 adopt(fresh)
                 tabs = [fresh]
@@ -1800,6 +1802,7 @@ final class Browser: NSObject, ObservableObject {
         }
 
         remember(tab, at: index)
+        Bench.shared.forget(tab)
         tab.close()
         tabs.remove(at: index)
         if activeID == tab.id {
@@ -3258,6 +3261,8 @@ extension Browser: WKNavigationDelegate, WKUIDelegate {
         }
         tab.failure = nil
         tab.typing = false
+        Agent.clearWarm(tab.id)
+        Agent.clearDiffCache(tab.id)
         tab.navigationCommitted(webView.url)
         // Whatever you last set this site to, before it draws a single frame
         // at the wrong size.

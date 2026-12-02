@@ -1,0 +1,26 @@
+#!/bin/bash
+# Thin repo-root launcher for the native Swift `gweb` CLI binary.
+# Zero Python overhead: directly execs the compiled binary.
+set -euo pipefail
+
+SOURCE="$0"
+while [ -L "$SOURCE" ]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+ROOT="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+
+for CANDIDATE in \
+  "$ROOT/.build/release/gweb" \
+  "$ROOT/.build/debug/gweb" \
+  "$ROOT/build/Search.app/Contents/MacOS/gweb" \
+  "/Applications/Search.app/Contents/MacOS/gweb"
+do
+  if [ -x "$CANDIDATE" ]; then
+    exec "$CANDIDATE" "$@"
+  fi
+done
+
+echo "error: native gweb binary not built yet. Run: swift build --product gweb -c release" >&2
+exit 1

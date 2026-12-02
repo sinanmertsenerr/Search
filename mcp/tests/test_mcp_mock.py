@@ -735,6 +735,97 @@ class TestAuditFixRegressionsMcp(_McpMockTestBase):
         self.assertIn("=== [12/12] https://mcp-12.test/u11 ===", out12)
         self.assertGreaterEqual(self.srv.max_concurrent, 8)
 
+    def test_p0_fixes_batch_is_error_images_tabid_key_aliases_selectors_and_no_hijack(self) -> None:
+        # 1. read_page() without tabId must NOT hijack current['id']!
+        search_mcp.current["id"] = None
+        self.call_text("read_page", {})
+        self.assertIsNone(search_mcp.current["id"])
+
+        # 2. batch failing step MUST set MCP isError: True on JSON-RPC response
+        err_rpc = search_mcp.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 901,
+                "method": "tools/call",
+                "params": {
+                    "name": "batch",
+                    "arguments": {
+                        "steps": [{"do": "click", "ref": "r999"}],
+                        "stopOnError": True,
+                    },
+                },
+            }
+        )
+        assert err_rpc is not None
+        self.assertTrue(err_rpc["result"].get("isError", False))
+
+        # 3. batch with open + shot(inline=True) + output=last preserves image block AND emits tabId header
+        shot_rpc = search_mcp.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 902,
+                "method": "tools/call",
+                "params": {
+                    "name": "batch",
+                    "arguments": {
+                        "steps": [
+                            {"do": "open", "url": "https://p0.test/img"},
+                            {"do": "shot", "scale": 0.5, "inline": True},
+                        ],
+                        "output": "last",
+                    },
+                },
+            }
+        )
+        assert shot_rpc is not None
+        self.assertFalse(shot_rpc["result"].get("isError", False))
+        blocks = shot_rpc["result"]["content"]
+        self.assertTrue(any(b.get("type") == "image" for b in blocks), blocks)
+        txt_blocks = "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+        self.assertIn("tabId:", txt_blocks)
+        self.call_text("tabs_close")
+
+        # 4. computer(key) accepts keys/key/text; computer(screenshot) defaults scale=0.5;
+        #    form_input / upload_file / computer accept selector & match; console/network support max_chars
+        self.call_text("tabs_create", {"url": "https://p0.test/form"})
+        self.srv.clear_requests()
+        self.call_text("computer", {"action": "key", "keys": "Enter"})
+        self.assertEqual(self.srv.requests_for("a.key")[-1]["keys"], "Enter")
+        self.call_text("computer", {"action": "key", "key": "Tab"})
+        self.assertEqual(self.srv.requests_for("a.key")[-1]["keys"], "Tab")
+
+        self.call_text("computer", {"action": "screenshot", "inline": False})
+        self.assertAlmostEqual(self.srv.requests_for("a.shot")[-1]["scale"], 0.5)
+
+        self.call_text("form_input", {"selector": "#search-input", "value": "by-sel"})
+        self.call_text("form_input", {"match": "Search", "value": "by-match"})
+        self.call_text("computer", {"action": "left_click", "selector": "#submit-btn"})
+        self.call_text("computer", {"action": "left_click", "match": "Submit", "role": "button"})
+
+        # upload_file with selector & match
+        with tempfile.NamedTemporaryFile("wb", suffix=".txt", delete=False) as tf:
+            tf.write(b"hello")
+            tmp_path = tf.name
+        try:
+            up_sel = self.call_text("upload_file", {"selector": "#file-upload", "paths": [tmp_path]})
+            self.assertIn("1 file", up_sel)
+            up_match = self.call_text("upload_file", {"match": "Upload", "paths": [tmp_path]})
+            self.assertIn("1 file", up_match)
+        finally:
+            os.unlink(tmp_path)
+
+        # console & network max_chars bound
+        tid = search_mcp.current["id"]
+        assert tid is not None
+        for i in range(15):
+            self.srv.add_console_message(tid, f"console payload number {i} " + ("z" * 40), level="log")
+            self.srv.add_network_request(tid, f"https://p0.test/api/item/{i}/" + ("q" * 40), status=200)
+        con_cut = self.call_text("read_console_messages", {"max_chars": 80})
+        self.assertIn("truncated", con_cut)
+        net_cut = self.call_text("read_network_requests", {"max_chars": 80})
+        self.assertIn("truncated", net_cut)
+        self.call_text("tabs_close")
+
 
 if __name__ == "__main__":
     unittest.main()

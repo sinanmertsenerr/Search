@@ -277,9 +277,9 @@ struct SettingsPanel: View {
                 Switch(on: $prefs.floatsAway)
             }
             Rule()
-            // One setting for how far Claude reaches, off to your own tabs
+            // One setting for how far AI agents reach, off to your own tabs
             // (see ClaudeAccess); on, it starts at the least.
-            Line("Let Claude use Search", prefs.claude.detail) {
+            Line("Let AI agents use Search", prefs.claude.detail) {
                 Switch(on: Binding(get: { prefs.claude != .off }, set: { prefs.claude = $0 ? .own : .off }))
             }
             if prefs.claude != .off {
@@ -289,9 +289,9 @@ struct SettingsPanel: View {
                 if prefs.claude == .own {
                     HStack {
                         Spacer()
-                        Pill("Forget Claude's sign-ins") {
+                        Pill("Forget agent sign-ins") {
                             Bench.shared.forgetClaudeSignIns(browser: browser)
-                            browser.announce("Claude's sign-ins are gone")
+                            browser.announce("Agent sign-ins are gone")
                         }
                     }
                     .padding(.horizontal, 14)
@@ -299,6 +299,8 @@ struct SettingsPanel: View {
                 }
                 Rule()
                 ClaudeSetup(browser: browser)
+                Rule()
+                GeminiSetup(browser: browser)
             }
         }
     }
@@ -1118,9 +1120,7 @@ struct Switch: View {
     }
 }
 
-/// A small capsule that does one thing. Outlined by default; filled in ink
-/// when it is the thing you came here to press.
-/// Under "Let Claude use Search": what connecting Claude Code still needs,
+/// Under "Let AI agents use Search": what connecting Claude Code still needs,
 /// one step under another, each looked at as you go (see ClaudeLink). Every
 /// step that can be done from here has its button; the last one checks that
 /// Claude Code starts Search's connector and that it reaches Search.
@@ -1254,6 +1254,179 @@ struct ClaudeSetup: View {
     }
 }
 
+/// Under "Let AI agents use Search": connecting Gemini CLI, Antigravity and the
+/// native `gweb` CLI to Search, one step under another (see GeminiLink).
+struct GeminiSetup: View {
+    @ObservedObject var browser: Browser
+    @ObservedObject private var link = GeminiLink.shared
+    @ObservedObject private var bench = Bench.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: 16) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Connect Gemini & Antigravity")
+                        .font(.system(size: 13))
+                        .foregroundStyle(Palette.ink)
+                    Text("Gemini reaches Search through the native gweb CLI or the MCP connector. Each step is checked here as you go")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Palette.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                Pill("Check again") { link.refresh() }
+                    .disabled(link.busy || link.looking)
+            }
+            .padding(.bottom, 8)
+
+            step("Gemini & Antigravity", link.environment) { EmptyView() }
+
+            step("gweb CLI", link.cli) {
+                if !link.cli.done, link.cli != .checking,
+                   GeminiLink.gwebBinary != nil, !link.cliForeign {
+                    Pill(link.cliLinked ? "Update gweb" : "Install gweb", filled: true) {
+                        link.installGWeb { browser.announce($0) }
+                    }
+                    .disabled(link.busy)
+                }
+            }
+
+            step("MCP connector", link.mcp) {
+                Segmented(
+                    options: GeminiLink.Profile.allCases.map { ($0, $0.title) },
+                    selection: $link.profile
+                )
+            }
+            HStack(spacing: 6) {
+                if link.pythonPath == nil, link.mcp != .checking {
+                    Pill("Install Python…") { link.installPython() }
+                } else if GeminiLink.script != nil, link.mcp != .checking {
+                    if link.hasAntigravity, !link.antigravityForeign, !link.antigravityCurrent {
+                        Pill(link.antigravityRegistered ? "Update Antigravity" : "Add to Antigravity", filled: true) {
+                            link.addToAntigravity { browser.announce($0) }
+                        }
+                        .disabled(link.busy)
+                    }
+                    if link.geminiPath != nil, !link.geminiForeign, !link.geminiCurrent {
+                        Pill(
+                            link.geminiRegistered ? "Update Gemini CLI" : "Add to Gemini CLI",
+                            filled: !link.hasAntigravity || link.antigravityCurrent
+                        ) {
+                            link.addToGeminiCLI { browser.announce($0) }
+                        }
+                        .disabled(link.busy)
+                    }
+                }
+                Pill("Copy MCP JSON") {
+                    GeminiLink.copy(link.mcpJSON())
+                    browser.announce("Copied MCP JSON (\(link.profile.rawValue) profile)")
+                }
+                if link.geminiPath != nil || link.hasGeminiSettings || !link.hasAntigravity {
+                    Pill("Copy CLI command") {
+                        GeminiLink.copy(link.geminiCommand())
+                        browser.announce("Copied — paste it into Terminal")
+                    }
+                }
+            }
+            .padding(.leading, 26)
+            .padding(.bottom, 6)
+
+            step("Gemini skill", link.skill) {
+                if !link.skill.done, link.skill != .checking,
+                   GeminiLink.skillFile != nil, !link.skillForeign {
+                    Pill(link.skillLinked ? "Update skill" : "Install skill") {
+                        link.installSkill { browser.announce($0) }
+                    }
+                    .disabled(link.busy)
+                }
+                Pill("Copy path") {
+                    GeminiLink.copy(link.skillReference)
+                    browser.announce("Copied gemini-in-search skill path")
+                }
+            }
+
+            step("Connection", link.connection == .unknown && link.pythonPath != nil && GeminiLink.script != nil
+                 ? .missing("Not checked yet") : link.connection) {
+                if link.pythonPath != nil, GeminiLink.script != nil, link.connection != .checking {
+                    Pill("Check connection", filled: !link.connection.done && (link.mcp.done || link.cli.done)) {
+                        link.check()
+                    }
+                    .disabled(link.busy)
+                }
+            }
+
+            TimelineView(.periodic(from: .now, by: 5)) { _ in
+                Text(heard)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Palette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.top, 6)
+            .padding(.leading, 26)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .onAppear { link.refresh() }
+        // Back from Terminal, having installed something: looked at again.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in link.refresh() }
+    }
+
+    /// Whether Gemini has been heard from, and if not, how to get it going.
+    private var heard: String {
+        guard let when = bench.heardFromGemini else {
+            return "Gemini hasn't used Search since it opened. Run gweb doctor in Terminal, or ask Gemini: “\(GeminiLink.firstAsk)”"
+        }
+        let ago = Date().timeIntervalSince(when) < 10 ? "just now" : when.formatted(.relative(presentation: .named))
+        return "Last used by Gemini \(ago)"
+    }
+
+    private func step<Actions: View>(_ title: String, _ state: GeminiLink.Step, @ViewBuilder actions: () -> Actions) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            mark(state)
+                .frame(width: 16, height: 16)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(Palette.ink)
+                if !state.said.isEmpty {
+                    Text(state.said)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Palette.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+            }
+            Spacer(minLength: 8)
+            HStack(spacing: 6) { actions() }
+        }
+        .padding(.vertical, 6)
+    }
+
+    @ViewBuilder
+    private func mark(_ state: GeminiLink.Step) -> some View {
+        switch state {
+        case .done:
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 13))
+                .foregroundStyle(Palette.safe)
+        case .warning:
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(.system(size: 13))
+                .foregroundStyle(Palette.unsafe)
+        case .checking:
+            ProgressView()
+                .controlSize(.small)
+                .scaleEffect(0.6)
+        case .missing, .unknown:
+            Image(systemName: "circle.dashed")
+                .font(.system(size: 13))
+                .foregroundStyle(Palette.muted)
+        }
+    }
+}
+
+/// A small capsule that does one thing. Outlined by default; filled in ink
+/// when it is the thing you came here to press.
 struct Pill: View {
     let title: String
     var filled = false

@@ -22,7 +22,7 @@ import WebKit
 // a snapshot of nothing.
 
 @MainActor
-final class Bench {
+final class Bench: ObservableObject {
     static let shared = Bench()
     private var awake: NSObjectProtocol?
 
@@ -38,10 +38,22 @@ final class Bench {
     /// True while something is listening.
     private(set) var running = false
 
-    /// When Claude last asked something, through the MCP server: its
-    /// requests say so (see mcp/search_mcp.py). Settings shows it, as the
-    /// sign that Claude Code is connected (see ClaudeLink).
-    private(set) var heardFromClaude: Date?
+    /// When each AI client (`"claude"`, `"gemini"`, `"cli"`, …) last used
+    /// Search over the bench socket. Requests marked `"from": "settings"` do
+    /// not count as agent activity so Settings' own health check leaves these
+    /// untouched.
+    @Published private(set) var heardFrom: [String: Date] = [:]
+
+    /// When Claude last asked something, through the MCP server.
+    var heardFromClaude: Date? { heardFrom["claude"] }
+
+    /// When Gemini / Antigravity last asked something, through MCP or `gweb`.
+    var heardFromGemini: Date? { heardFrom["gemini"] }
+
+    /// Extracts the command verb from `"do"` or `"cmd"`.
+    static func requestVerb(_ request: [String: Any]) -> String {
+        (request["do"] as? String) ?? (request["cmd"] as? String) ?? ""
+    }
 
     /// The key code of a letter on a US keyboard, which is what WebKit reads
     /// alongside the characters; anything else goes as the space bar's.
@@ -174,7 +186,7 @@ final class Bench {
             unlink(path)
             return
         }
-        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+        _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
 
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
         source.setEventHandler { [weak self] in self?.accept() }
@@ -271,20 +283,56 @@ final class Bench {
         }
     }
 
-    /// Reads until a newline, hands the line up, writes the answer, closes.
-    /// Listens on after the line, for the script closing its end before the
-    /// answer: taken as gone, its ticket is called off.
+    /// Reference-counted file descriptor owner ensuring `close(fd)` runs only
+    /// after every attached libdispatch read/write source has finished
+    /// cancelling its kqueue watch.
+    @MainActor
+    private final class FDCloser {
+        let fd: Int32
+        private var refs: Int
+
+        init(fd: Int32, refs: Int) {
+            self.fd = fd
+            self.refs = refs
+        }
+
+        func retain() { refs += 1 }
+
+        func release() {
+            refs -= 1
+            if refs == 0 { close(fd) }
+        }
+    }
+
+    /// Speaks NDJSON over one accepted Unix stream socket. Supports both
+    /// legacy one-shot connections (1 request -> 1 reply -> close) and
+    /// persistent keepalive connections (`"keepalive": true`, optional
+    /// `"req_id"` correlation). Distinguishes client half-close
+    /// (`shutdown(SHUT_WR)`) from full disconnect (`close()`) and streams
+    /// large replies asynchronously via `DispatchSourceWrite` without ever
+    /// blocking `@MainActor`.
+    @MainActor
     private final class Client {
         let fd: Int32
+        private static var scratch = [UInt8](repeating: 0, count: 65536)
+
         private var bytes = Data()
-        /// The request is in; what else comes is not read as one.
-        private var heard = false
+        private var oneShotDispatched = false
+        private var readEOF = false
         private var closed = false
-        private let source: DispatchSourceRead
+        private var closeAfterDrain = false
+
+        private let closer: FDCloser
+        private let readSource: DispatchSourceRead
+        private var writeSource: DispatchSourceWrite?
+        private var writeQueue: [Data] = []
+        private var writeOffset = 0
+
+        private var nextToken: UInt64 = 1
+        private var inFlight: [UInt64: Ticket] = [:]
+
         private let handle: ([String: Any], Ticket, @escaping ([String: Any]) -> Void) -> Void
         private let gone: (Int32) -> Void
-        private var answered = false
-        let ticket = Ticket()
 
         init(
             fd: Int32,
@@ -294,54 +342,100 @@ final class Bench {
             self.fd = fd
             self.handle = handle
             self.gone = gone
-            fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
-            source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
-            source.setEventHandler { [weak self] in self?.read() }
-            source.setCancelHandler { close(fd) }
-            source.resume()
+            _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+            // 2 refs: 1 held by Client until `drop()`, 1 held by `readSource` until its cancel handler runs.
+            let closer = FDCloser(fd: fd, refs: 2)
+            self.closer = closer
+            readSource = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
+            readSource.setEventHandler { [weak self] in self?.read() }
+            readSource.setCancelHandler { closer.release() }
+            readSource.resume()
         }
 
         deinit {
-            if !source.isCancelled { source.cancel() }
+            if !readSource.isCancelled { readSource.cancel() }
+        }
+
+        /// True when the peer has closed its read end (full `close()`), as
+        /// opposed to half-closing only its write end (`shutdown(SHUT_WR)`).
+        private func isPeerWriteClosed() -> Bool {
+            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            let rc = Darwin.poll(&pfd, 1, 0)
+            guard rc > 0 else { return false }
+            return (pfd.revents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0
         }
 
         private func read() {
-            guard !closed else { return }
-            var chunk = [UInt8](repeating: 0, count: 65536)
-            let count = Darwin.read(fd, &chunk, chunk.count)
+            guard !closed, !readEOF else { return }
+            let count = Client.scratch.withUnsafeMutableBufferPointer { buf in
+                Darwin.read(fd, buf.baseAddress, buf.count)
+            }
             if count <= 0 {
-                if count == 0 || errno != EAGAIN {
-                    // Nobody left to answer.
-                    answered = true
+                if count == 0 {
+                    if isPeerWriteClosed() {
+                        // Peer closed its socket completely: abort in-flight work.
+                        drop()
+                    } else {
+                        // Peer called shutdown(SHUT_WR) and is still waiting for replies.
+                        // Cancel readSource cleanly; `closer` keeps `fd` open until `drop()`.
+                        readEOF = true
+                        closeAfterDrain = true
+                        if !readSource.isCancelled { readSource.cancel() }
+                        if inFlight.isEmpty && writeQueue.isEmpty { drop() }
+                    }
+                } else if errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR {
                     drop()
                 }
                 return
             }
-            guard !heard else { return }
-            // Only what just came is looked through for the end of the line:
-            // looking through all of it on every read, as it once did, took
-            // half a minute of the main thread for the 32 MB of a 24 MB file.
-            guard let end = chunk[0..<count].firstIndex(of: 0x0A) else {
-                bytes.append(contentsOf: chunk[0..<count])
-                // A line that never ends is not a request.
-                // Files Claude uploads come this way, as base64: room for 24 MB.
-                if bytes.count > 32_000_000 { say(["error": "request too long"]) }
-                return
+            guard !oneShotDispatched else { return }
+            // Scan only the newly read bytes so 32 MB base64 uploads stay O(N).
+            var cursor = 0
+            while cursor < count && !closed && !oneShotDispatched {
+                if let end = Client.scratch[cursor..<count].firstIndex(of: 0x0A) {
+                    bytes.append(contentsOf: Client.scratch[cursor..<end])
+                    cursor = end + 1
+                    let line = bytes
+                    bytes = Data()
+                    dispatchLine(line)
+                } else {
+                    bytes.append(contentsOf: Client.scratch[cursor..<count])
+                    // Files uploaded as base64 can reach ~32 MB.
+                    if bytes.count > 32_000_000 {
+                        bytes = Data()
+                        oneShotDispatched = true
+                        enqueue(["error": "request too long"], closeWhenDone: true)
+                    }
+                    break
+                }
             }
-            bytes.append(contentsOf: chunk[0..<end])
-            let line = bytes
-            bytes = Data()
-            heard = true
-            guard let json = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else {
-                say(["error": "not a JSON object"])
-                return
-            }
-            handle(json, ticket) { [weak self] answer in self?.say(answer) }
         }
 
-        private func say(_ answer: [String: Any]) {
-            guard !answered, !closed else { return }
-            answered = true
+        private func dispatchLine(_ line: Data) {
+            guard let json = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else {
+                oneShotDispatched = true
+                enqueue(["error": "not a JSON object"], closeWhenDone: true)
+                return
+            }
+            let keepalive = json["keepalive"] as? Bool == true
+            let reqId = json["req_id"]
+            if !keepalive { oneShotDispatched = true }
+            let token = nextToken
+            nextToken &+= 1
+            let ticket = Ticket()
+            inFlight[token] = ticket
+            handle(json, ticket) { [weak self] answer in
+                guard let self, !self.closed else { return }
+                guard self.inFlight.removeValue(forKey: token) != nil else { return }
+                var reply = answer
+                if let reqId { reply["req_id"] = reqId }
+                let shouldClose = !keepalive || (self.readEOF && self.inFlight.isEmpty)
+                self.enqueue(reply, closeWhenDone: shouldClose)
+            }
+        }
+
+        private func enqueue(_ answer: [String: Any], closeWhenDone: Bool) {
+            guard !closed else { return }
             // Check validity first: `JSONSerialization.data` throws an
             // uncatchable ObjC `NSInvalidArgumentException` on NaN or
             // Infinity (such as from JavaScript or a null CGRect).
@@ -350,44 +444,90 @@ final class Bench {
                 ? ((try? JSONSerialization.data(withJSONObject: answer)) ?? fallback)
                 : fallback
             out.append(0x0A)
-            out.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress else { return }
-                var sent = 0
-                var waits = 0
-                while sent < raw.count {
-                    let n = Darwin.write(fd, base + sent, raw.count - sent)
-                    if n > 0 {
-                        sent += n
-                        continue
-                    }
-                    // A zero write does not set `errno`; stop rather than read
-                    // a stale error, and bound EAGAIN retries so a stalled
-                    // peer cannot freeze the main thread.
-                    if n == 0 { break }
-                    let err = errno
-                    if err == EINTR, waits < 250 {
-                        waits += 1
-                        continue
-                    }
-                    if (err == EAGAIN || err == EWOULDBLOCK), waits < 250 {
-                        waits += 1
-                        usleep(2000)
-                        continue
-                    }
-                    break
+            writeQueue.append(out)
+            if closeWhenDone { closeAfterDrain = true }
+            flushWrites()
+        }
+
+        private func flushWrites() {
+            guard !closed else { return }
+            var eintrCount = 0
+            while !writeQueue.isEmpty {
+                let frame = writeQueue[0]
+                let remaining = frame.count - writeOffset
+                if remaining <= 0 {
+                    writeQueue.removeFirst()
+                    writeOffset = 0
+                    continue
                 }
+                let n = frame.withUnsafeBytes { raw -> Int in
+                    guard let base = raw.baseAddress else { return 0 }
+                    return Darwin.write(fd, base + writeOffset, remaining)
+                }
+                if n > 0 {
+                    writeOffset += n
+                    eintrCount = 0
+                    if writeOffset >= frame.count {
+                        writeQueue.removeFirst()
+                        writeOffset = 0
+                    }
+                    continue
+                }
+                if n == 0 {
+                    drop()
+                    return
+                }
+                let err = errno
+                if err == EINTR && eintrCount < 16 {
+                    eintrCount += 1
+                    continue
+                }
+                if err == EAGAIN || err == EWOULDBLOCK || err == EINTR {
+                    armWriteSource()
+                    return
+                }
+                // Fatal socket error (EPIPE / ECONNRESET / etc.).
+                drop()
+                return
             }
-            drop()
+            // Queue drained: release any active write source.
+            if let ws = writeSource {
+                writeSource = nil
+                ws.cancel()
+            }
+            if closeAfterDrain && inFlight.isEmpty {
+                drop()
+            }
+        }
+
+        private func armWriteSource() {
+            guard writeSource == nil, !closed else { return }
+            closer.retain()
+            let closer = self.closer
+            let ws = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: .main)
+            ws.setEventHandler { [weak self] in self?.flushWrites() }
+            ws.setCancelHandler { closer.release() }
+            writeSource = ws
+            ws.resume()
         }
 
         /// Once: the descriptor's number may be another file's after it.
-        /// Closing happens in the source's cancel handler once libdispatch
-        /// finishes tearing down its watch.
+        /// Closing happens via `FDCloser` once libdispatch finishes tearing
+        /// down every active source watching `fd`.
         func drop() {
             guard !closed else { return }
             closed = true
-            ticket.cancel()
-            if !source.isCancelled { source.cancel() }
+            writeQueue.removeAll()
+            writeOffset = 0
+            let pending = Array(inFlight.values)
+            inFlight.removeAll()
+            pending.forEach { $0.cancel() }
+            if !readSource.isCancelled { readSource.cancel() }
+            if let ws = writeSource {
+                writeSource = nil
+                if !ws.isCancelled { ws.cancel() }
+            }
+            closer.release()
             gone(fd)
         }
     }
@@ -405,16 +545,24 @@ final class Bench {
             ticket.cancel()
             given(reply)
         }
-        let patience = (request["do"] as? String) == "wait" ? (request["seconds"] as? Double ?? 30) + 5
-            : (request["do"] as? String) == "claude-setup" ? 90
-            : Bench.agentPatience(request["do"] as? String ?? "", request) ?? 25
-        DispatchQueue.main.asyncAfter(deadline: .now() + patience) { answer(["error": "no answer within \(Int(patience)) s"]) }
+        let verb = Bench.requestVerb(request)
+        let patience = verb == "wait" ? (request["seconds"] as? Double ?? 30) + 5
+            : verb == "claude-setup" ? 90
+            : Bench.agentPatience(verb, request) ?? 25
+        let timeoutWork = DispatchWorkItem {
+            answer(["error": "no answer within \(Int(patience)) s"])
+        }
+        ticket.onCancel { timeoutWork.cancel() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + patience, execute: timeoutWork)
         guard let browser else {
             answer(["error": "no browser"])
             return
         }
-        let verb = request["do"] as? String ?? ""
-        if request["from"] as? String == "claude" { heardFromClaude = Date() }
+        if !verb.isEmpty,
+           let rawFrom = (request["from"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !rawFrom.isEmpty, rawFrom != "settings" {
+            heardFrom[rawFrom] = Date()
+        }
 
         switch verb {
         case "tabs":
@@ -2589,8 +2737,15 @@ final class Bench {
 
         let finishLoaded: (Tab) -> Void = { [weak self] tab in
             guard let self, ticket?.cancelled != true else { return }
-            // A beat for what the page does as it comes up (see `settle`).
-            self.settle(tab, until: Date().addingTimeInterval(0.25), ticket: ticket) { [weak self, weak tab] in
+            let scheme = tab.address?.scheme?.lowercased() ?? ""
+            if tab.failure != nil || scheme == "data" || scheme == "about" {
+                var out = self.describe(tab)
+                if let failure = tab.failure { out["failure"] = failure }
+                answer(out)
+                return
+            }
+            // A brief beat for SPA hydration / initial XHRs (see `settle`).
+            self.settle(tab, until: Date().addingTimeInterval(0.20), ticket: ticket) { [weak self, weak tab] in
                 guard let self, let tab, ticket?.cancelled != true else { return }
                 var out = self.describe(tab)
                 if let failure = tab.failure { out["failure"] = failure }
@@ -2598,7 +2753,13 @@ final class Bench {
             }
         }
 
-        if !tab.loading, tab.address != nil {
+        let isReady: (Tab, Bool, URL?, String?) -> Bool = { tab, isLoading, address, failure in
+            guard !isLoading, !(tab.built?.isLoading ?? false), let address else { return false }
+            if failure != nil || address.absoluteString == "about:blank" { return true }
+            return !tab.hollow
+        }
+
+        if isReady(tab, tab.loading, tab.address, tab.failure) {
             finishLoaded(tab)
             return
         }
@@ -2625,25 +2786,25 @@ final class Bench {
         waiter.timer = timeout
         DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: timeout)
 
-        waiter.watch = tab.$loading.combineLatest(tab.$address)
+        waiter.watch = tab.$loading.combineLatest(tab.$address, tab.$failure)
             .sink(
                 receiveCompletion: { _ in
                     guard waiter.finish(), ticket?.cancelled != true else { return }
                     answer(["error": "tab closed"])
                 },
-                receiveValue: { [weak self, weak tab] isLoading, address in
+                receiveValue: { [weak self, weak tab] isLoading, address, failure in
                     if ticket?.cancelled == true {
                         _ = waiter.finish()
                         return
                     }
-                    guard !isLoading, address != nil else { return }
+                    guard let tab, isReady(tab, isLoading, address, failure) else { return }
                     guard waiter.finish() else { return }
                     // `@Published` emits in `willSet`, before `tab.loading` and
                     // `tab.failure` have been updated. Yield one main-queue turn
                     // so `describe(tab)` sees the settled post-load state.
                     DispatchQueue.main.async { [weak self, weak tab] in
                         guard let self, let tab, ticket?.cancelled != true else { return }
-                        if tab.loading, limit.timeIntervalSinceNow > 0 {
+                        if !isReady(tab, tab.loading, tab.address, tab.failure), limit.timeIntervalSinceNow > 0 {
                             self.wait(for: tab, until: limit, ticket: ticket, answer)
                             return
                         }
@@ -2654,7 +2815,7 @@ final class Bench {
     }
 
     /// A loaded page, left to its scripts until none of the requests they
-    /// started is still open — seen twice, 25 ms apart — or the deadline.
+    /// started is still open — seen twice, 15 ms apart — or the deadline.
     /// Without the listener that counts requests (see Agent.hook), a loaded
     /// page counts as quiet.
     private func settle(
@@ -2685,7 +2846,9 @@ final class Bench {
         if immediate {
             probe()
         } else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { probe() }
+            let work = DispatchWorkItem { probe() }
+            ticket?.onCancel { work.cancel() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.015, execute: work)
         }
     }
 

@@ -67,17 +67,59 @@ READ_ONLY_TOOLS = frozenset(
     }
 )
 
-SCHEMA_BYTE_BUDGET = 12_000
+GEMINI_EXPECTED_TOOLS = frozenset(
+    {
+        "web_browse",
+        "web_run",
+        "web_inspect",
+        "web_eval",
+        "web_tab",
+    }
+)
+
+SCHEMA_BYTE_BUDGET = 15_000
+GEMINI_SCHEMA_BYTE_BUDGET = 6_000
 INSTRUCTIONS_CHAR_BUDGET = 600
+
+
+def _find_untyped_schema_nodes(node: Any, path: str = "$", *, is_root: bool = True) -> List[str]:
+    """Return paths of any JSON Schema nodes that Gemini function declarations reject."""
+    issues: List[str] = []
+    if not isinstance(node, dict):
+        return issues
+    if not node:
+        issues.append(f"{path}: empty untyped schema {{}}")
+        return issues
+    t = node.get("type")
+    if t is None and "enum" not in node and "anyOf" not in node and "oneOf" not in node:
+        issues.append(f"{path}: missing 'type'")
+    if t == "object" and not is_root and not node.get("properties"):
+        issues.append(f"{path}: bare object without properties")
+    if t == "array":
+        items = node.get("items")
+        if not isinstance(items, dict) or not items:
+            issues.append(f"{path}: array missing typed items")
+        else:
+            issues.extend(_find_untyped_schema_nodes(items, f"{path}.items", is_root=False))
+    for k, v in (node.get("properties") or {}).items():
+        issues.extend(_find_untyped_schema_nodes(v, f"{path}.{k}", is_root=False))
+    return issues
 
 
 class StdioMcpProcess:
     """Context manager driving `mcp/search_mcp.py` over real stdio pipes."""
 
-    def __init__(self, socket_path: str, screenshot_dir: str, extra_env: Optional[Dict[str, str]] = None) -> None:
+    def __init__(
+        self,
+        socket_path: str,
+        screenshot_dir: str,
+        extra_env: Optional[Dict[str, str]] = None,
+        extra_args: Optional[List[str]] = None,
+    ) -> None:
         self.socket_path = socket_path
         self.screenshot_dir = screenshot_dir
         self.extra_env = dict(extra_env or {})
+        self.extra_args = list(extra_args or [])
         self.proc: Optional[subprocess.Popen[str]] = None
         self._lines: "queue.Queue[Optional[str]]" = queue.Queue()
         self._reader: Optional[threading.Thread] = None
@@ -91,10 +133,12 @@ class StdioMcpProcess:
         env["PYTHONUNBUFFERED"] = "1"
         env.pop("SEARCH_WORLD", None)
         env.pop("SEARCH_PROBE", None)
+        env.pop("SEARCH_MCP_PROFILE", None)
+        env.pop("SEARCH_MCP_FROM", None)
         env.update(self.extra_env)
 
         self.proc = subprocess.Popen(
-            [sys.executable, _MCP_SCRIPT],
+            [sys.executable, _MCP_SCRIPT, *self.extra_args],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -255,6 +299,8 @@ class TestMcpConformance(unittest.TestCase):
                         self.assertFalse(ann.get("readOnlyHint"), f"{name}: expected readOnlyHint=False")
                     if name == "tabs_close":
                         self.assertTrue(ann.get("destructiveHint"))
+                    schema_issues = _find_untyped_schema_nodes(schema, name)
+                    self.assertEqual(schema_issues, [], f"Gemini-incompatible schema in {name}: {schema_issues}")
 
             compact_bytes = len(json.dumps(tools, separators=(",", ":")).encode("utf-8"))
             self.assertLessEqual(
@@ -447,6 +493,214 @@ class TestMcpConformance(unittest.TestCase):
                 os.path.exists(os.path.join(td, "__pycache__")),
                 "search_mcp.py created __pycache__ beside itself, which invalidates Search.app codesign",
             )
+
+    def test_gemini_profile_5_tools_e2e_and_from_tag(self) -> None:
+        with MockSearchServer() as srv, StdioMcpProcess(
+            srv.socket_path, srv.temp_dir, extra_args=["--profile", "gemini"]
+        ) as mcp:
+            init = mcp.rpc("initialize", {"protocolVersion": "2025-03-26"}, mid=1)
+            self.assertLessEqual(len(init["result"]["instructions"]), INSTRUCTIONS_CHAR_BUDGET)
+
+            tools = mcp.rpc("tools/list", mid=2)["result"]["tools"]
+            self.assertEqual(len(tools), 5)
+            self.assertEqual({t["name"] for t in tools}, GEMINI_EXPECTED_TOOLS)
+            for tool in tools:
+                issues = _find_untyped_schema_nodes(tool["inputSchema"], tool["name"])
+                self.assertEqual(issues, [], f"Gemini schema issue in {tool['name']}: {issues}")
+                if tool["name"] == "web_inspect":
+                    self.assertTrue(tool["annotations"]["readOnlyHint"])
+            compact_bytes = len(json.dumps(tools, separators=(",", ":")).encode("utf-8"))
+            self.assertLessEqual(
+                compact_bytes,
+                GEMINI_SCHEMA_BYTE_BUDGET,
+                f"gemini tools/list exceeded budget: {compact_bytes} B > {GEMINI_SCHEMA_BYTE_BUDGET} B",
+            )
+
+            # 1. web_inspect(mode="tabs") sends from="gemini"
+            tabs_r = mcp.rpc("tools/call", {"name": "web_inspect", "arguments": {"mode": "tabs"}}, mid=3)
+            self.assertFalse(tabs_r["result"].get("isError", False))
+            self.assertIn("Access:", tabs_r["result"]["content"][0]["text"])
+            self.assertEqual(srv.requests_for("a.tabs")[-1].get("from"), "gemini")
+
+            # 2. web_browse (reader + multi-URL)
+            br = mcp.rpc(
+                "tools/call",
+                {"name": "web_browse", "arguments": {"url": "https://gem.test/doc", "mode": "reader"}},
+                mid=4,
+            )
+            self.assertFalse(br["result"].get("isError", False))
+            self.assertIn("# gem.test/doc", br["result"]["content"][0]["text"])
+
+            # 3. web_run with match, optional banner, observe=diff, auto_close=True
+            run_ok = mcp.rpc(
+                "tools/call",
+                {
+                    "name": "web_run",
+                    "arguments": {
+                        "url": "https://gem.test/form",
+                        "auto_close": True,
+                        "steps": [
+                            {"do": "click", "match": "Missing Cookie", "optional": True},
+                            {"do": "fill", "match": "Search", "value": "gemini-fast"},
+                            {"do": "click", "match": "Submit"},
+                        ],
+                    },
+                },
+                mid=5,
+            )
+            self.assertFalse(run_ok["result"].get("isError", False), run_ok)
+            self.assertIn("gemini-fast", run_ok["result"]["content"][0]["text"])
+
+            # web_run failing step MUST set MCP isError: True
+            run_err = mcp.rpc(
+                "tools/call",
+                {
+                    "name": "web_run",
+                    "arguments": {
+                        "url": "https://gem.test/err",
+                        "auto_close": True,
+                        "steps": [{"do": "click", "match": "DoesNotExist"}],
+                    },
+                },
+                mid=6,
+            )
+            self.assertTrue(run_err["result"].get("isError", False), run_err)
+
+            # 4. web_tab open + pending dialog int counter on web_inspect(page) + capture + eval spill + existing-tab auto_close
+            opened = mcp.rpc("tools/call", {"name": "web_tab", "arguments": {"action": "open", "url": "https://gem.test/live"}}, mid=7)
+            self.assertFalse(opened["result"].get("isError", False))
+            opened_tid = srv.tabs[-1].id
+            srv.queue_dialog(opened_tid, kind="alert", message="Notice!")
+            pg_with_dlg = mcp.rpc("tools/call", {"name": "web_inspect", "arguments": {"mode": "page"}}, mid=11)
+            self.assertFalse(pg_with_dlg["result"].get("isError", False), pg_with_dlg)
+            self.assertIn("dialogs: 1", pg_with_dlg["result"]["content"][0]["text"])
+
+            cap = mcp.rpc("tools/call", {"name": "web_inspect", "arguments": {"mode": "capture", "inline": False}}, mid=8)
+            self.assertFalse(cap["result"].get("isError", False))
+            cap_text = cap["result"]["content"][0]["text"]
+            self.assertIn("saved:", cap_text)
+            self.assertIn("gem.test/live", cap_text)
+
+            # web_eval oversized output > 24KB auto-spills to /tmp/gweb-out-*.txt
+            srv.js_handler = lambda tab, code: ("X" * 30_000) if code == "BIG" else 42
+            ev = mcp.rpc("tools/call", {"name": "web_eval", "arguments": {"code": "BIG"}}, mid=9)
+            self.assertFalse(ev["result"].get("isError", False))
+            ev_text = ev["result"]["content"][0]["text"]
+            self.assertIn("[output spilled to ", ev_text)
+            self.assertIn("gweb-out-", ev_text)
+            # Clean up spilled file
+            for line in ev_text.splitlines():
+                if line.startswith("[output spilled to "):
+                    sp = line[len("[output spilled to "):].split(" ", 1)[0].strip()
+                    if os.path.exists(sp):
+                        os.unlink(sp)
+
+            # web_run on existing tab with auto_close=True must NOT attach observe="diff" after trailing close
+            srv.clear_requests()
+            run_close = mcp.rpc(
+                "tools/call",
+                {
+                    "name": "web_run",
+                    "arguments": {
+                        "tabId": opened_tid,
+                        "auto_close": True,
+                        "steps": [{"do": "fill", "match": "Search", "value": "bye"}],
+                    },
+                },
+                mid=10,
+            )
+            self.assertFalse(run_close["result"].get("isError", False), run_close)
+            last_batch_req = srv.requests_for("a.batch")[-1]
+            self.assertNotIn("observe", last_batch_req)
+            self.assertIsNone(srv.get_tab(opened_tid))
+
+        # Verify SEARCH_MCP_FROM=settings override (used by GeminiLink.swift health check)
+        with MockSearchServer() as srv, StdioMcpProcess(
+            srv.socket_path,
+            srv.temp_dir,
+            extra_args=["--profile", "gemini"],
+            extra_env={"SEARCH_MCP_FROM": "settings"},
+        ) as mcp:
+            r = mcp.rpc("tools/call", {"name": "web_inspect", "arguments": {"mode": "tabs"}}, mid=1)
+            self.assertFalse(r["result"].get("isError", False))
+            self.assertEqual(srv.requests_for("a.tabs")[-1].get("from"), "settings")
+
+    def test_notifications_cancelled_aborts_inflight_tool_call(self) -> None:
+        with MockSearchServer() as srv, StdioMcpProcess(srv.socket_path, srv.temp_dir) as mcp:
+            # Ensure server is warm and listening on stdin before timing cancellation
+            self.assertEqual(mcp.rpc("ping", mid=1)["result"], {})
+            srv.set_delay("a.read", 2.0)
+
+            # 1. Mid-flight cancellation (socket already blocked in recv)
+            t0 = time.monotonic()
+            mcp.send_json(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 501,
+                    "method": "tools/call",
+                    "params": {"name": "read_page", "arguments": {}},
+                }
+            )
+            time.sleep(0.08)
+            mcp.send_json(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": {"requestId": 501, "reason": "user aborted"},
+                }
+            )
+            reply = mcp.recv_json(timeout=1.5)
+            elapsed = time.monotonic() - t0
+            self.assertEqual(reply["id"], 501)
+            self.assertTrue(reply["result"].get("isError", False))
+            self.assertLess(elapsed, 0.8, f"cancelled request took too long: {elapsed:.2f}s")
+
+            # 2. Immediate back-to-back cancellation (before worker enters ask_socket)
+            t1 = time.monotonic()
+            mcp.send_json(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 502,
+                    "method": "tools/call",
+                    "params": {"name": "read_page", "arguments": {}},
+                }
+            )
+            mcp.send_json(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": {"requestId": 502, "reason": "immediate abort"},
+                }
+            )
+            reply2 = mcp.recv_json(timeout=1.5)
+            elapsed2 = time.monotonic() - t1
+            self.assertEqual(reply2["id"], 502)
+            self.assertTrue(reply2["result"].get("isError", False))
+            self.assertLess(elapsed2, 0.8, f"immediate cancelled request took too long: {elapsed2:.2f}s")
+
+    def test_bounded_stdin_eof_does_not_hang_on_stalled_socket(self) -> None:
+        with MockSearchServer() as srv, StdioMcpProcess(
+            srv.socket_path,
+            srv.temp_dir,
+            extra_env={"SEARCH_MCP_SHUTDOWN_GRACE": "0.25"},
+        ) as mcp:
+            srv.set_delay("a.read", 3.0)
+            t0 = time.monotonic()
+            mcp.send_json(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 601,
+                    "method": "tools/call",
+                    "params": {"name": "read_page", "arguments": {}},
+                }
+            )
+            time.sleep(0.05)
+            mcp.close_stdin()
+            assert mcp.proc is not None
+            rc = mcp.proc.wait(timeout=2.0)
+            elapsed = time.monotonic() - t0
+            self.assertEqual(rc, 0)
+            self.assertLess(elapsed, 1.2, f"EOF shutdown hung too long: {elapsed:.2f}s")
 
 
 if __name__ == "__main__":
