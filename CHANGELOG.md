@@ -52,6 +52,9 @@ in [ROADMAP.md](ROADMAP.md).
 
 ### Fixed
 
+- Typing in the address field with a long history does less work per key. Search keeps just the best suggestions, picks the last eight pages for the History menu, and reuses the order of the full list as you narrow a search.
+- Large tab groups take less work to draw and close. Background tabs no longer wait for a window when Search starts, and sleeping tabs share a limited cache of previews.
+
 - Pages load again after Search has been open a while. Every app an extension talks to (Bitwarden's desktop app, iCloud Passwords' helper) kept two of Search's files open after it ended, for as long as Search ran; an extension that keeps trying an app that isn't running left thousands overnight, until Search could open no more. With a VPN server set up, every page goes through Search's own relay, even with the VPN off, so it showed as No connection on every site while other browsers worked. An app that ends now lets go of its files, and a one-off message to one that quit at once no longer waits for ever.
 - A tab dragged in the sidebar stays under the hand and the others make way for it, with the row changing once, when it is let go. It used to flicker, jumping back a place and drifting forward at each tab it passed.
 - A site can turn what you say into text — a dictation box, a spoken answer, anything using the Web Speech API's SpeechRecognition. It was refused every time with service-not-allowed, before macOS was ever asked, because Search never said what speech recognition is for; macOS now asks once, the first time a site listens, and Privacy & Security › Speech Recognition lists Search. Refused there later, or with speech recognition off on the Mac, the top of the page says so with Open Settings, straight to the switch — as for your location.

@@ -17,6 +17,7 @@ let package = Package(
             name: "gweb",
             path: "Sources/GWeb",
             swiftSettings: [.swiftLanguageMode(.v5)]
-        )
+        ),
+        .testTarget(name: "SearchTests", dependencies: ["Search"])
     ]
 )

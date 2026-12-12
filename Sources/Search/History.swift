@@ -79,7 +79,12 @@ struct Words {
     /// accents, as UTF-8 — compared byte for byte, which is what keeps a
     /// key press quick over ten thousand places.
     static func fold(_ text: String) -> [UInt8] {
-        Array(lower(text).utf8)
+        // ASCII needs only case folding. Keep the full Unicode rules for
+        // every other address and title, including the Turkish dotless i.
+        if text.utf8.allSatisfy({ $0 < 128 }) {
+            return text.utf8.map { (65...90).contains($0) ? $0 + 32 : $0 }
+        }
+        return Array(lower(text).utf8)
     }
 
     /// The dotless ı is a letter of its own rather than an accented i, so
@@ -130,6 +135,7 @@ final class History: ObservableObject {
     private var visits: [String: Visit] = [:] {
         didSet {
             recentCache = nil
+            timeline = nil
             objectWillChange.send()
         }
     }
@@ -138,6 +144,9 @@ final class History: ObservableObject {
     /// into the address field included — and sorting the whole history for
     /// it each time cost more than everything else a key press does.
     private var recentCache: [Trace]?
+    /// Built only when the full list is requested. Searching it keeps
+    /// the same order and reuses the parsed addresses across keystrokes.
+    private var timeline: [Trace]?
     /// Each place's address and title, folded for `Words`, kept between key
     /// presses rather than folded again for every place on every key. Checked
     /// against the title it was made from, the one part of a place that
@@ -147,7 +156,12 @@ final class History: ObservableObject {
     private var marked: (from: [Bookmark], places: [String: (title: String, url: URL)])?
     private var saving = false
 
-    init() { load() }
+    private let file: URL?
+
+    init(file: URL? = Store.file("history.json")) {
+        self.file = file
+        load()
+    }
 
     // MARK: - which place
 
@@ -270,27 +284,25 @@ final class History: ObservableObject {
         var id: String { key }
     }
 
+    // Deep visits also credit the host. Its untitled credit is not a
+    // second page in either the menu or the history panel.
+    private func trace(_ visit: Visit) -> Trace? {
+        guard !visit.title.isEmpty || visit.key.contains("/"),
+              let url = URL(string: visit.url) else { return nil }
+        return Trace(key: visit.key, title: visit.title, url: url, last: visit.last, count: visit.count)
+    }
+
     func everything(matching typed: String = "") -> [Trace] {
+        let rows: [Trace]
+        if let timeline {
+            rows = timeline
+        } else {
+            rows = visits.values.compactMap(trace).sorted { $0.last > $1.last }
+            timeline = rows
+        }
         let words = Words(typed)
-        return visits.values
-            // Every visit to a page also credits its domain, so the address
-            // field can offer the front door. Those credits have no title of
-            // their own, and in a list of where you have been they are a second
-            // copy of every line.
-            .filter { !($0.title.isEmpty && !$0.key.contains("/")) }
-            .filter { words.isEmpty || words.fit(in: text($0.key, $0.title)) != nil }
-            .sorted { $0.last > $1.last }
-            .compactMap { visit in
-                URL(string: visit.url).map {
-                    Trace(
-                        key: visit.key,
-                        title: visit.title,
-                        url: $0,
-                        last: visit.last,
-                        count: visit.count
-                    )
-                }
-            }
+        guard !words.isEmpty else { return rows }
+        return rows.filter { words.fit(in: text($0.key, $0.title)) != nil }
     }
 
     /// One place taken off the list. Coalesced like a visit: an extension
@@ -307,9 +319,21 @@ final class History: ObservableObject {
     /// history has changed.
     func recent() -> [Trace] {
         if let recentCache { return recentCache }
-        let made = Array(everything().prefix(8))
-        recentCache = made
-        return made
+        if let timeline {
+            let pages = Array(timeline.prefix(8))
+            recentCache = pages
+            return pages
+        }
+        var newest: [Trace] = []
+        for visit in visits.values {
+            if newest.count == 8, visit.last <= newest[7].last { continue }
+            guard let page = trace(visit) else { continue }
+            let slot = newest.firstIndex { $0.last < page.last } ?? newest.count
+            newest.insert(page, at: slot)
+            if newest.count > 8 { newest.removeLast() }
+        }
+        recentCache = newest
+        return newest
     }
 
     // MARK: - reading
@@ -324,50 +348,47 @@ final class History: ObservableObject {
         // An empty field proposes nothing. A list of guesses in front of
         // someone who has not yet said what they want is noise, and it is in
         // the way of the one thing they came here to do.
-        guard !needle.isEmpty else { return [] }
+        guard !needle.isEmpty, limit > 0 else { return [] }
 
         let words = Words(needle)
         let now = Date()
         let kept = places(of: bookmarks)
-        var scored: [(Suggestion, Double)] = []
+        // The field shows only a handful of places. Keep that many in
+        // order and parse a URL only if it can enter the list. Equal scores
+        // prefer shorter keys, then the original traversal order.
+        var best: [(place: Suggestion, score: Double)] = []
+        func offer(_ key: String, _ title: String, _ kind: Suggestion.Kind,
+                   _ score: Double, _ address: @autoclosure () -> URL?) {
+            var slot = best.count
+            while slot > 0 {
+                let previous = best[slot - 1]
+                guard score > previous.score ||
+                    (score == previous.score && key.count < previous.place.key.count) else { break }
+                slot -= 1
+            }
+            guard slot < limit, let url = address(),
+                  kind != .visited || !Engine.isResults(url) else { return }
+            if best.count == limit { best.removeLast() }
+            best.insert((Suggestion(key: key, title: title, url: url, kind: kind), score), at: slot)
+        }
 
         for visit in visits.values {
-            guard let rank = rank(visit.key, text(visit.key, visit.title), needle, words),
-                  let url = URL(string: visit.url),
-                  // The search row under what was typed is already that page;
-                  // every search ever made, offered back, would bury the
-                  // places among them.
-                  !Engine.isResults(url)
-            else { continue }
-            scored.append((
-                Suggestion(key: visit.key, title: visit.title, url: url, kind: .visited),
-                rank + 4 + standing(visit, now: now) + (kept[visit.key] == nil ? 0 : 1)
-            ))
+            guard let rank = rank(visit.key, visit.title, needle, words) else { continue }
+            let score = rank + 4 + standing(visit, now: now) + (kept[visit.key] == nil ? 0 : 1)
+            offer(visit.key, visit.title, .visited, score, URL(string: visit.url))
         }
 
         for (key, bookmark) in kept where visits[key] == nil {
-            guard let rank = rank(key, text(key, bookmark.title), needle, words) else { continue }
-            scored.append((
-                Suggestion(key: key, title: bookmark.title, url: bookmark.url, kind: .bookmark),
-                rank + 4 + 1
-            ))
+            guard let rank = rank(key, bookmark.title, needle, words) else { continue }
+            offer(key, bookmark.title, .bookmark, rank + 5, bookmark.url)
         }
 
-        // Only where memory has nothing to offer. A list of famous websites is
-        // a poor substitute for knowing where someone actually goes.
-        for known in History.known where visits[known.0] == nil && kept[known.0] == nil {
-            guard let rank = rank(known.0, text(known.0, known.1), needle, words) else { continue }
-            guard let url = URL(string: "https://" + known.0) else { continue }
-            scored.append((
-                Suggestion(key: known.0, title: known.1, url: url, kind: .known),
-                rank
-            ))
+        // Only where memory has nothing to offer.
+        for (key, title) in History.known where visits[key] == nil && kept[key] == nil {
+            guard let rank = rank(key, title, needle, words) else { continue }
+            offer(key, title, .known, rank, URL(string: "https://" + key))
         }
-
-        return scored
-            .sorted { $0.1 == $1.1 ? $0.0.key.count < $1.0.key.count : $0.1 > $1.1 }
-            .prefix(limit)
-            .map(\.0)
+        return best.map(\.place)
     }
 
     /// What the field should draw greyed out after the caret: the rest of the
@@ -395,14 +416,14 @@ final class History: ObservableObject {
     /// middle of a host; a word buried inside a longer one last. "blog" can
     /// find six articles from three sites this way, but only below every
     /// site called blog-something.
-    private func rank(_ key: String, _ text: [UInt8], _ needle: String, _ words: Words) -> Double? {
+    private func rank(_ key: String, _ title: String, _ needle: String, _ words: Words) -> Double? {
         if key.hasPrefix(needle) { return 6 }
         // Read in place: this runs for every place in the history on every
         // key, and splitting each key into new strings was most of its cost.
         let host = key[..<(key.firstIndex(of: "/") ?? key.endIndex)]
         // "hub" finding github.com, once the "git" has been skipped.
         if let dot = host.firstIndex(of: "."), host[host.index(after: dot)...].hasPrefix(needle) { return 3 }
-        let fit = words.isLetters ? nil : words.fit(in: text)
+        let fit = words.isLetters ? nil : words.fit(in: text(key, title))
         if fit == .starts { return 2.5 }
         // Only from two letters up. A single letter matching anywhere inside
         // a name turns "x" into example.com and netflix.com, which is not what
@@ -453,13 +474,10 @@ final class History: ObservableObject {
 
     // MARK: - the file
 
-    private static var folder: URL { Store.folder }
-    private static var file: URL { Store.file("history.json") }
-
     private func load() {
-        guard let data = try? Data(contentsOf: History.file) else { return }
+        guard let file, let data = try? Data(contentsOf: file) else { return }
         guard let list = try? JSONDecoder().decode([Visit].self, from: data) else {
-            Store.quarantine(History.file)
+            Store.quarantine(file)
             return
         }
         // Keys written by an older Search can meet under the new rule:
@@ -523,6 +541,7 @@ final class History: ObservableObject {
     /// cleared, and the app quitting.
     private func write(now: Bool = false) {
         saving = false
+        guard let file else { return }
         let moment = Date()
         // A cap, so the file can't grow without end. What goes is what has
         // been visited least and longest ago. Ten thousand, now that each
@@ -532,7 +551,7 @@ final class History: ObservableObject {
             .sorted { frecency($0, now: moment) > frecency($1, now: moment) }
             .prefix(10_000)
             .map { $0 }
-        let folder = History.folder, file = History.file
+        let folder = file.deletingLastPathComponent()
         let put: @Sendable () -> Void = {
             guard let data = try? JSONEncoder().encode(list) else { return }
             try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

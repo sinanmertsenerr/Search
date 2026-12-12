@@ -43,7 +43,7 @@ struct HistoryPanel: View {
     @ObservedObject var browser: Browser
 
     @FocusState private var hunting: Bool
-    @State private var traces: [History.Trace] = []
+    @State private var pageCount = 0
     /// The list as drawn: each day's name, then its pages. Worked out when
     /// the history or the search changes, not each time the panel is drawn.
     @State private var lines: [Listed] = []
@@ -54,7 +54,7 @@ struct HistoryPanel: View {
             VStack(alignment: .leading, spacing: 14) {
                 Hunt(text: $browser.recallHunt, prompt: "Search everywhere you have been", focus: $hunting)
 
-                if traces.isEmpty {
+                if pageCount == 0 {
                     Card { Nothing(browser.recallHunt.isEmpty ? "Nothing yet." : "Nothing matches.") }
                 } else {
                     // Lazy: only the lines in view are made. Two thousand of
@@ -109,7 +109,7 @@ struct HistoryPanel: View {
                 sweeps
             } else {
                 HStack {
-                    Text(traces.count == 1 ? "1 page" : "\(traces.count) pages")
+                    Text(pageCount == 1 ? "1 page" : "\(pageCount) pages")
                         .font(.system(size: 12))
                         .foregroundStyle(Palette.muted)
                     Spacer()
@@ -155,18 +155,31 @@ struct HistoryPanel: View {
     }
 
     private func refresh() {
-        traces = browser.history.everything(matching: browser.recallHunt)
+        let traces = browser.history.everything(matching: browser.recallHunt)
+        pageCount = traces.count
+        lines = Self.listed(traces)
+    }
+
+    static func listed(_ traces: [History.Trace]) -> [Listed] {
+        // Already newest first. Each day is one continuous run, so find
+        // midnight once per day and keep the order of the matching pages.
         let calendar = Calendar.current
-        let grouped = Dictionary(grouping: traces) { calendar.startOfDay(for: $0.last) }
         var made: [Listed] = []
-        for day in grouped.keys.sorted(by: >) {
-            let rows = grouped[day]!.sorted { $0.last > $1.last }
+        made.reserveCapacity(traces.count)
+        var index = 0
+        while index < traces.count {
+            let day = calendar.startOfDay(for: traces[index].last)
             made.append(Listed(id: "day " + day.description, kind: .day(When.day(day))))
-            for (index, trace) in rows.enumerated() {
-                made.append(Listed(id: trace.id, kind: .trace(trace, first: index == 0, last: index == rows.count - 1)))
+            let first = index
+            while index < traces.count {
+                let trace = traces[index]
+                let last = index + 1 == traces.count || traces[index + 1].last < day
+                made.append(Listed(id: trace.id, kind: .trace(trace, first: index == first, last: last)))
+                index += 1
+                if last { break }
             }
         }
-        lines = made
+        return made
     }
 
     /// One line of the list: a day's name, or a page under it.
