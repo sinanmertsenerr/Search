@@ -192,6 +192,7 @@ final class Favicons {
               let rep = NSBitmapImageRep(data: tiff),
               let png = rep.representation(using: .png, properties: [:])
         else { return }
+        let folder = Favicons.folder
         let file = Favicons.file(key)
         DispatchQueue.global(qos: .utility).async {
             try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

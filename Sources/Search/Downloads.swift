@@ -808,7 +808,7 @@ final class Downloads: NSObject, ObservableObject {
     private func save(now: Bool = false) {
         let records = items.map(Record.init)
         let file = Downloads.file
-        let write = {
+        let write: @Sendable () -> Void = {
             guard let data = try? JSONEncoder().encode(records) else { return }
             try? FileManager.default.createDirectory(
                 at: file.deletingLastPathComponent(), withIntermediateDirectories: true

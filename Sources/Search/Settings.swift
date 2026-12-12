@@ -414,8 +414,11 @@ struct SettingsPanel: View {
                 Segmented(options: Glyph.allCases.map { ($0, $0.title) }, selection: $prefs.glyph)
             }
             Rule()
-            Line("Open new tabs", "Where ⌘T puts a new tab in the row. Pinned tabs stay first") {
-                Picker("", selection: $prefs.newTabSpot) {
+            Line("Open new tabs", newTabSpotDetail) {
+                Picker("", selection: Binding(
+                    get: { prefs.newTabSpot },
+                    set: { spot in withAnimation(Motion.settle) { prefs.newTabSpot = spot } }
+                )) {
                     ForEach(NewTabSpot.allCases) { spot in
                         Text(spot.title).tag(spot)
                     }
@@ -461,6 +464,10 @@ struct SettingsPanel: View {
                 Switch(on: $prefs.newWindowFront)
             }
             Rule()
+            Line("Open a link in a new window with three fingers", "Click a link with three fingers on the trackpad and it opens in a small window of its own. Open in Search there moves it into a tab here.") {
+                Switch(on: $prefs.threeFingerWindow)
+            }
+            Rule()
             Line("Glance", "Hold \(prefs.glanceTrigger.key) and click a link to look at it over the page instead of opening a tab. esc or a click beside it puts it away; the arrow keeps it as a tab.") {
                 Switch(on: $prefs.glances)
             }
@@ -481,6 +488,13 @@ struct SettingsPanel: View {
                 Switch(on: $prefs.usesSpaces)
             }
         }
+    }
+
+    private var newTabSpotDetail: String {
+        if prefs.newTabSpot == .top {
+            return "Every new tab — ⌘T, +, links and agent tabs — opens directly below pinned tabs, above tab groups."
+        }
+        return "Where every new tab — ⌘T, +, links and agent tabs — opens in the row. Pinned tabs stay first; At the top also puts tabs above tab groups."
     }
 
     /// ⌘-click and ⇧⌘-click between them: one goes to the tab, the other

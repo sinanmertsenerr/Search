@@ -1711,8 +1711,8 @@ extension Bench {
         guard ticket?.cancelled != true else { return }
         guard index < steps.count else { done(); return }
         let step = steps[index]
-        step {
-            guard ticket?.cancelled != true else { return }
+        step { [weak self] in
+            guard self != nil, ticket?.cancelled != true else { return }
             web.evaluateJavaScript("0") { [weak self] _, _ in
                 MainActor.assumeIsolated {
                     guard ticket?.cancelled != true else { return }

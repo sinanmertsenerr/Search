@@ -6,6 +6,7 @@ import UserNotifications
 import IOKit.pwr_mgt
 import CryptoKit
 import JavaScriptCore
+import AVFoundation
 
 // The Chrome APIs WebKit doesn't have, filled in by the browser itself.
 //
@@ -2970,7 +2971,7 @@ enum ExtensionShims {
     /// Offscreen documents, one per extension, as Chrome allows.
     static var offscreen: [String: WKWebView] = [:]
     /// One voice for every extension that reads aloud.
-    static let speaker = NSSpeechSynthesizer()
+    static let speaker = AVSpeechSynthesizer()
 
     static func answer(_ message: Any, from context: WKWebExtensionContext, owner: Extensions) async throws -> Any? {
         guard let body = message as? [String: Any], let api = body["api"] as? String else {
@@ -3412,31 +3413,46 @@ enum ExtensionShims {
         // MARK: speech
         case "tts.speak":
             let options = (args.count > 1 ? args[1] : nil) as? [String: Any] ?? [:]
-            if !(options["enqueue"] as? Bool ?? false) { speaker.stopSpeaking() }
+            if !(options["enqueue"] as? Bool ?? false) { _ = speaker.stopSpeaking(at: .immediate) }
+            let text = first as? String ?? ""
+            guard !text.isEmpty else { return nil }
+            let utterance = AVSpeechUtterance(string: text)
             if let voice = options["voiceName"] as? String,
-               let match = NSSpeechSynthesizer.availableVoices.first(where: { NSSpeechSynthesizer.attributes(forVoice: $0)[.name] as? String == voice }) {
-                speaker.setVoice(match)
+               let match = AVSpeechSynthesisVoice.speechVoices().first(where: { $0.name == voice }) {
+                utterance.voice = match
+            } else if let lang = options["lang"] as? String,
+                      let match = AVSpeechSynthesisVoice(language: lang) {
+                utterance.voice = match
             }
-            if let rate = options["rate"] as? Double { speaker.rate = Swift.Float(180 * rate) }
-            speaker.startSpeaking(first as? String ?? "")
+            // Chrome's rate is a multiplier around 1.0; AVSpeechUtterance centers normal speed at 0.5.
+            if let rate = options["rate"] as? Double, rate.isFinite {
+                utterance.rate = min(AVSpeechUtteranceMaximumSpeechRate,
+                                     max(AVSpeechUtteranceMinimumSpeechRate, AVSpeechUtteranceDefaultSpeechRate * Swift.Float(rate)))
+            }
+            if let pitch = options["pitch"] as? Double, pitch.isFinite {
+                utterance.pitchMultiplier = min(2.0, max(0.5, Swift.Float(pitch)))
+            }
+            if let volume = options["volume"] as? Double, volume.isFinite {
+                utterance.volume = min(1.0, max(0.0, Swift.Float(volume)))
+            }
+            speaker.speak(utterance)
             return nil
         case "tts.stop":
-            speaker.stopSpeaking()
+            _ = speaker.stopSpeaking(at: .immediate)
             return nil
         case "tts.pause":
-            speaker.pauseSpeaking(at: .immediateBoundary)
+            _ = speaker.pauseSpeaking(at: .immediate)
             return nil
         case "tts.resume":
-            speaker.continueSpeaking()
+            _ = speaker.continueSpeaking()
             return nil
         case "tts.isSpeaking":
             return speaker.isSpeaking
         case "tts.getVoices":
-            return NSSpeechSynthesizer.availableVoices.map { voice -> [String: Any] in
-                let attributes = NSSpeechSynthesizer.attributes(forVoice: voice)
-                return ["voiceName": attributes[.name] as? String ?? voice.rawValue,
-                        "lang": (attributes[.localeIdentifier] as? String ?? "").replacingOccurrences(of: "_", with: "-"),
-                        "remote": false, "eventTypes": ["start", "end"]]
+            return AVSpeechSynthesisVoice.speechVoices().map { voice -> [String: Any] in
+                ["voiceName": voice.name,
+                 "lang": voice.language.replacingOccurrences(of: "_", with: "-"),
+                 "remote": false, "eventTypes": ["start", "end"]]
             }
 
         // MARK: the worker, up before a page talks to it
