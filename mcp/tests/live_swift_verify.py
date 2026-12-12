@@ -329,6 +329,22 @@ def run_verifications(app_path: str, base_url: str) -> None:
             "Inside Box" in scoped and "Inside Input" in scoped and "Outside Box" not in scoped,
             scoped.replace("\n", " | ")[:160],
         )
+        # Exercise native Swift snapshots directly so client fallback cannot mask a regression.
+        read = {"do": "a.read", "id": tid, "coords": False}
+        baseline = client.ask(read)["page"]
+        client.ask(dict(read, max=1))
+        after_limit = client.ask(dict(read, diff=True))
+        check("limited reads preserve the full-page baseline", after_limit.get("unchanged") is True)
+        inside = next(line for line in baseline.splitlines() if "Inside Box" in line)
+        client.ask(dict(read, ref=inside.split("]", 1)[0].lstrip("[")))
+        after_ref = client.ask(dict(read, diff=True))
+        check("subtree reads preserve the full-page baseline", after_ref.get("unchanged") is True)
+        client.js("document.body.prepend(document.getElementById('outside')); true", tab_id=tid)
+        reordered = client.ask(dict(read, diff=True))
+        page = reordered.get("page", "")
+        check("reordered elements return the new page in DOM order",
+              reordered.get("unchanged") is False and "Outside Box" in page
+              and "Inside Box" in page and page.index("Outside Box") < page.index("Inside Box"))
         missing_reply = client.ask({"do": "a.read", "id": tid, "selector": "#does-not-exist"}, check_ok=False)
         check(
             "a.read(selector='#does-not-exist') returns clean error",

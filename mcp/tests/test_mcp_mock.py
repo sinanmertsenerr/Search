@@ -58,6 +58,7 @@ class _McpMockTestBase(unittest.TestCase):
         search_mcp.recording.update(on=False, frames=[])
 
     def tearDown(self) -> None:
+        search_mcp.client.close_pool()
         search_mcp.client = self._orig_client
         search_mcp._initial_client = self._orig_initial_client
         search_mcp.SOCKET = self._orig_socket
@@ -91,6 +92,56 @@ class _McpMockTestBase(unittest.TestCase):
 
 
 class TestBrowseTool(_McpMockTestBase):
+    def test_browse_reports_load_failure_in_both_profiles(self) -> None:
+        bad, good = "https://bad.test/", "https://good.test/"
+        self.srv.register_page(bad, failure="navigation failed")
+        self.srv.register_page(good, title="Healthy")
+        tabs = len(self.srv.tabs)
+        for tool in ("browse", "web_browse"):
+            for args in ({"url": bad}, {"urls": [bad, good]}):
+                result = self.rpc_call(tool, args)["result"]
+                self.assertTrue(result["isError"])
+                body = result["content"][0]["text"]
+                self.assertIn("navigation failed", body)
+                if "urls" in args:
+                    self.assertIn("Healthy", body)
+                self.assertEqual(len(self.srv.tabs), tabs)
+        self.assertEqual(len(self.srv.requests_for("a.read")), 2)
+
+    def test_audit_pins_tab_across_concurrent_session_change(self) -> None:
+        client = search_mcp.client
+        other = client.open("https://other.test/")["id"]
+        target = client.open("https://target.test/")["id"]
+        read = client.read
+
+        def switch_after_read(*args, **kwargs):
+            reply = read(*args, **kwargs)
+            client.current_tab = other
+            return reply
+
+        with mock.patch.object(client, "read", side_effect=switch_after_read):
+            self.call_text("web_inspect", {"mode": "audit"})
+        for verb in ("a.read", "a.console", "a.network"):
+            self.assertEqual(self.srv.requests_for(verb)[0]["id"], target)
+        self.assertEqual(client.current_tab, other)
+
+    def test_audit_overlaps_slow_requests_without_changing_output(self) -> None:
+        tid = search_mcp.client.open("https://audit.test/")["id"]
+        for verb in ("a.read", "a.console", "a.network"):
+            self.srv.set_delay(verb, 0.02)
+        args = {"mode": "audit", "tabId": tid}
+        expected = self.call_text("web_inspect", args)
+        barrier = threading.Barrier(3, timeout=2)
+
+        def overlap(req):
+            barrier.wait()
+            return 0
+
+        for verb in ("a.read", "a.console", "a.network"):
+            self.srv.set_delay(verb, overlap)
+        self.assertEqual(self.call_text("web_inspect", args), expected)
+        self.assertFalse(barrier.broken)
+
     def test_browse_single_modes_and_keep_open(self) -> None:
         self.srv.register_page(
             "https://mcp-browse.test/doc",

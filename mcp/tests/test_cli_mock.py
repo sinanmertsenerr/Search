@@ -142,6 +142,17 @@ class TestSwebCliMock(unittest.TestCase):
         self.assertEqual(self.run_sweb(["close"]).returncode, 0)
         self.assertEqual(len(self.srv.tabs), base_tabs)
 
+    def test_fetch_failure_and_limited_read_state(self) -> None:
+        self.srv.register_page("https://broken.test/", failure="navigation failed")
+        failed = self.run_sweb(["fetch", "https://broken.test/"])
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn("navigation failed", failed.stdout)
+        opened = self.run_sweb(["fetch", "https://snapshot.test/", "--keep-open"])
+        self.assertEqual(opened.returncode, 0, opened.stderr)
+        limited = self.run_sweb(["read", "--max", "1"])
+        self.assertEqual(limited.returncode, 0, limited.stderr)
+        self.assertIn("unchanged:", self.run_sweb(["read", "--diff"]).stdout)
+
     def test_multi_positional_file_stdin_and_partial_error(self) -> None:
         urls = [f"https://cli-multi.test/p{i}" for i in range(4)]
         for i, u in enumerate(urls):

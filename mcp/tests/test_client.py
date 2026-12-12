@@ -1124,6 +1124,80 @@ class TestAuditFixRegressions(unittest.TestCase):
 
 
 class TestContractV2AndP0Fixes(unittest.TestCase):
+    def test_lost_reply_never_replays_actions(self) -> None:
+        with MockSearchServer() as srv:
+            client = SearchClient(socket_path=srv.socket_path, auto_launch=False)
+            self.addCleanup(client.close_pool)
+            for command in ({"do": "a.click", "ref": "r4"}, {"do": "a.batch"},
+                            {"do": "a.console", "clear": True}, {"do": "a.read", "diff": True}):
+                client.tabs()  # warm the connection
+                srv.inject_disconnect()
+                with self.assertRaisesRegex(SocketUnavailable, "outcome unknown"):
+                    client.ask(command)
+            client.tabs()
+            srv.inject_disconnect()
+            self.assertIn("tabs", client.tabs())
+
+    def test_cancel_all_parallel_reads_and_cleanup(self) -> None:
+        with MockSearchServer(delays={"a.read": 1.5}) as srv:
+            client = SearchClient(socket_path=srv.socket_path, auto_launch=False)
+            self.addCleanup(client.close_pool)
+            key = "parallel-reads"
+            self.addCleanup(sc._ACTIVE_SOCKETS.clear_aborted, key)
+            tabs = len(srv.tabs)
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(1) as caller:
+                job = caller.submit(client.browse, urls=["https://cancel.test/"] * 8, workers=4, cancel_key=key)
+                deadline = time.monotonic() + 1
+                while len(srv.requests_for("a.read")) < 4 and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                self.assertEqual(len(srv.requests_for("a.read")), 4)
+                self.assertTrue(client.abort_request(key))
+                with self.assertRaisesRegex(Refused, "cancelled"):
+                    job.result(timeout=0.75)
+                self.assertEqual(len(srv.requests_for("a.open")), 4)
+                self.assertTrue(all(req["closeOnCancel"] for req in srv.requests_for("a.open")))
+                self.assertEqual(len(srv.tabs), tabs)
+
+    def test_concurrent_audits_share_bounded_workers(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        with MockSearchServer() as srv, mock.patch.object(sc, "_BROWSE_SLOTS", 2):
+            client = SearchClient(socket_path=srv.socket_path, auto_launch=False)
+            self.addCleanup(client.close_pool)
+            urls = [f"https://audit.test/{i}" for i in range(4)]
+            threads = {"browse": set(), "audit": set()}
+            lock = threading.Lock()
+            original = client.ask
+
+            def track(cmd, **kwargs):
+                role = "audit" if cmd["do"] in ("a.network", "a.console") else "browse"
+                with lock:
+                    threads[role].add(threading.current_thread())
+                return original(cmd, **kwargs)
+
+            with mock.patch.object(client, "ask", side_effect=track), ThreadPoolExecutor(3) as callers:
+                jobs = [callers.submit(client.browse, urls=urls, mode="audit") for _ in range(3)]
+                for job in jobs:
+                    result = job.result(timeout=5)
+                    self.assertTrue(result["ok"], result["text"])
+                    self.assertEqual([item["url"] for item in result["results"]], urls)
+            for role, workers in threads.items():
+                self.assertGreater(len(workers), 0)
+                self.assertLessEqual(len(workers), 2 if role == "browse" else 4)
+            self.assertTrue(threads["audit"].isdisjoint(threads["browse"]))
+
+    def test_read_limit_and_coords_isolate_batch_snapshots(self) -> None:
+        with MockSearchServer() as srv:
+            client = SearchClient(socket_path=srv.socket_path, auto_launch=False)
+            self.addCleanup(client.close_pool)
+            tid = client.open("https://snapshot.test/")["id"]
+            client.read(tid)
+            client.execute_batch([{"do": "read", "max": 1}, {"do": "read", "coords": False}], tab_id=tid)
+            for options in ({}, {"max_items": 1}, {"coords": False}):
+                delta = client.read(tid, diff=True, **options)["diff"]
+                self.assertTrue(delta["is_diff"])
+                self.assertFalse(delta["changed"])
+
     def test_keepalive_connection_reuse_and_oneshot_fallback(self) -> None:
         # 1. Persistent keepalive reuses a single AF_UNIX connection across sequential requests
         with MockSearchServer(supports_keepalive=True) as srv:

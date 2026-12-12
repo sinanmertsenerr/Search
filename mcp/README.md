@@ -82,7 +82,7 @@ Designed to eliminate turn ping-pong and schema bloat (5 tools, ~5.6 KB, 100% st
 | `tabs_create`, `tabs_close`, `tab_show` | Open a tab (`mobile`, `private`, `wait: false`, `seconds`), close it, or bring it to the front |
 | `navigate` | Go to a URL, or `back`, `forward`, `reload`, `hard` (as ⇧⌘R), `empty` (clears site cache first); supports `wait: false`, `seconds`, and `observe` |
 | `resize_page` | Resize an agent tab (e.g. `390×844` with `mobile: true` for iPhone UA & layout) |
-| `read_page` | Interactive (`filter: "interactive"`) or all labeled (`filter: "all"`) elements with stable refs (`r12`, `f1.r4`). Supports `ref` or CSS `selector` scoping, `diff: true` (isolated per `(tab, filter, viewport_only, selector)` cache key), `viewport_only`, `coords`, and `compact` |
+| `read_page` | Interactive (`filter: "interactive"`) or all labeled (`filter: "all"`) elements with stable refs (`r12`, `f1.r4`). Supports `ref` or CSS `selector` scoping, `diff: true` (separate baselines by tab, filter, viewport, coordinates and item limit; scoped reads do not replace the whole page), `viewport_only`, `coords`, and `compact` |
 | `find` | Finds elements by text, label, placeholder, role, id, or name |
 | `get_page_text` | Article/main text (`mode: "reader"` for cleaned Markdown, or under one `ref`), with optional `max_chars` bound |
 | `computer` | Real NSEvent clicks, drags, typing, key chords (`keys`/`key`/`text`), scrolls, hovers, waits, and screenshots. Supports `ref`, `selector`, `match`, `coordinate`, `norm`, `observe`, and `settle: false`. `screenshot` defaults to `scale=0.5`, supports `max_dim`, `annotate` (Set-of-Mark), `save_to_disk`, and `inline: false` |
@@ -97,7 +97,9 @@ Designed to eliminate turn ping-pong and schema bloat (5 tools, ~5.6 KB, 100% st
 
 ### MCP server performance & protocol upgrades
 
-- **Keepalive socket pooling + `req_id` correlation:** `search_client.py` reuses persistent `AF_UNIX` connections (`"keepalive": true`) with automatic 1-retry reconnect fallback for older one-shot `Search.app` builds.
+- **Keepalive socket pooling + `req_id` correlation:** `search_client.py` reuses persistent `AF_UNIX` connections (`"keepalive": true`) and retries a dropped connection once only for replay-safe queries. If an action loses its reply, check the page before retrying. A request ID correlates replies but does not deduplicate actions.
+- **Shared workers:** Each Python client shares 18 multi-URL workers and up to 36 log workers across calls. Each multi-URL call still defaults to six tabs and accepts up to twelve. Standalone audits pin the tab and overlap slow page, console and network reads after measuring the first call.
+- **Browse errors:** A failed navigation sets `ok: false` and MCP `isError: true`. Multi-URL results keep successful pages in input order. A page still loading at the deadline carries a warning and can return partial content.
 - **Concurrent dispatch + `notifications/cancelled` socket abort:** `search_mcp.py` executes `tools/call` requests on a bounded `ThreadPoolExecutor(max_workers=8)`, supports JSON-RPC 2.0 batch arrays, aborts in-flight sockets immediately when the MCP host sends `notifications/cancelled`, and drains boundedly (`SHUTDOWN_GRACE_SECONDS`, default 5 s) on stdin EOF instead of hanging.
 - **Strict Gemini-compatible schemas & MCP 2025 annotations:** Zero untyped `{}` or bare `{"type": "object"}` properties in either profile, plus `readOnlyHint: true` on inspection tools.
 - **Auto-spill pull-model:** Oversized tool/CLI outputs (`>24 KB`) spill atomically to `/tmp/gweb-out-*.txt` (`0600`) with a compact head+tail preview.

@@ -382,6 +382,11 @@ extension Bench {
                 if let webmcp = statusResult["webmcp"] as? [String], !webmcp.isEmpty {
                     out["webmcp"] = webmcp
                 }
+                // A subtree is not a baseline for a full-page read.
+                if let ref = request["ref"] as? String, !ref.isEmpty {
+                    then(out)
+                    return
+                }
                 Agent.applyDiff(
                     to: &out,
                     tab: tab,
@@ -389,6 +394,7 @@ extension Bench {
                     viewportOnly: viewportOnly,
                     selector: selector,
                     coords: coords,
+                    maxItems: request["max"] as? Int,
                     diff: diff
                 )
                 then(out)
@@ -446,9 +452,23 @@ extension Bench {
                 answer(describe(tab))
                 return
             }
+            // While a temporary browse tab is loading, the client has no ID
+            // to close it with. Ticket.cancel also runs on successful replies.
+            var handedOff = false
+            if request["closeOnCancel"] as? Bool == true {
+                ticket.onCancel { [weak self, weak browser, weak tab] in
+                    guard !handedOff, let browser, let tab, tab.bench,
+                          browser.tabs.contains(where: { $0 === tab }) else { return }
+                    browser.close(tab)
+                    self?.forget(tab)
+                }
+            }
             wait(for: tab, until: Date().addingTimeInterval(Agent.double(request["seconds"]) ?? 20), ticket: ticket) { [weak self] out in
                 guard let self, !ticket.cancelled else { return }
-                self.withObserve(request, tab: tab, browser: browser, ticket: ticket, self.decorated(out, tab), answer)
+                self.withObserve(request, tab: tab, browser: browser, ticket: ticket, self.decorated(out, tab)) { reply in
+                    handedOff = true
+                    answer(reply)
+                }
             }
 
         case "a.show":
@@ -3303,6 +3323,7 @@ extension Agent {
         let viewportOnly: Bool
         let selector: String
         let coords: Bool
+        let maxItems: Int?
     }
 
     struct SnapshotState {
@@ -3327,6 +3348,7 @@ extension Agent {
         viewportOnly: Bool,
         selector: String,
         coords: Bool,
+        maxItems: Int?,
         diff: Bool
     ) {
         guard let fullPage = out["page"] as? String else { return }
@@ -3335,7 +3357,7 @@ extension Agent {
         let rawBody = allLines.count > 2 ? Array(allLines.dropFirst(2)) : []
         let body = rawBody.filter { !$0.isEmpty && !$0.hasPrefix("… more than ") }
         let url = baseURL(tab.built?.url ?? tab.address)
-        let key = SnapshotKey(tab: tab.id, filter: filter, viewportOnly: viewportOnly, selector: selector, coords: coords)
+        let key = SnapshotKey(tab: tab.id, filter: filter, viewportOnly: viewportOnly, selector: selector, coords: coords, maxItems: maxItems)
         let previous = snapshots[key]
         snapshots[key] = SnapshotState(url: url, header: header, lines: body)
 
@@ -3345,16 +3367,24 @@ extension Agent {
             out["unchanged"] = false
             return
         }
-        let prevSet = Set(previous.lines)
-        let currSet = Set(body)
-        let added = body.filter { !prevSet.contains($0) }
-        let removed = previous.lines.filter { !currSet.contains($0) }
-        if added.isEmpty && removed.isEmpty {
+        if body == previous.lines {
             out["diff"] = true
             out["unchanged"] = true
             out["page"] = header + "\n(unchanged)"
             return
         }
+        let prevSet = Set(previous.lines)
+        let currSet = Set(body)
+        // A +/- list cannot represent reordering or a change in multiplicity.
+        // Send the full page whenever the common subsequences differ.
+        guard previous.lines.lazy.filter({ currSet.contains($0) })
+            .elementsEqual(body.lazy.filter { prevSet.contains($0) }) else {
+            out["diff"] = false
+            out["unchanged"] = false
+            return
+        }
+        let added = body.filter { !prevSet.contains($0) }
+        let removed = previous.lines.filter { !currSet.contains($0) }
         var deltaLines = [header, "(diff: +\(added.count) / -\(removed.count) of \(body.count))"]
         deltaLines.append(contentsOf: added.map { "+ " + $0 })
         deltaLines.append(contentsOf: removed.map { "- " + $0 })

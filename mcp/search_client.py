@@ -74,7 +74,10 @@ BATCH_TIMEOUT = 170.0
 PATIENCE = 10.0
 MAX_UPLOAD_BYTES = 24_000_000
 MAX_SLEEP_SECONDS = 30.0
-MAX_PARALLEL_WORKERS = 12
+MAX_PARALLEL_WORKERS = 12  # per browse call
+# Share capacity for three default six-URL groups across MCP calls. Each
+# audit reads the page in its own slot and can request two log workers.
+_BROWSE_SLOTS = 18
 SCROLL_TICK_PX = 100.0
 MOBILE_VIEWPORT = (390.0, 844.0)
 DEFAULT_SPILL_THRESHOLD = 24_000
@@ -206,8 +209,8 @@ class _ActiveSockets:
     """Thread-safe registry of in-flight bench.sock sockets keyed by cancel/req id."""
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._by_key: Dict[str, socket.socket] = {}
+        self._lock = threading.Condition()
+        self._by_key: Dict[str, set[socket.socket]] = {}
         self._aborted: set = set()
 
     def register(self, key: str, sock: socket.socket) -> bool:
@@ -215,13 +218,16 @@ class _ActiveSockets:
         with self._lock:
             if key in self._aborted:
                 return False
-            self._by_key[key] = sock
+            self._by_key.setdefault(key, set()).add(sock)
             return True
 
     def unregister(self, key: str, sock: socket.socket) -> None:
         with self._lock:
-            if self._by_key.get(key) is sock:
-                self._by_key.pop(key, None)
+            sockets = self._by_key.get(key)
+            if sockets:
+                sockets.discard(sock)
+                if not sockets:
+                    del self._by_key[key]
 
     def clear_aborted(self, key: str) -> None:
         with self._lock:
@@ -231,39 +237,39 @@ class _ActiveSockets:
         with self._lock:
             return key in self._aborted
 
-    def abort(self, key: str) -> bool:
-        """Immediately wake & abort the in-flight socket for `key` via SHUT_RDWR.
-
-        Important (macOS/Darwin): NEVER call `sock.close()` from another thread
-        while the owning thread is blocked in `poll()` inside `sock.recv()` — on
-        XNU that races with `poll()` and can hang until the socket timeout expires.
-        `shutdown(SHUT_RDWR)` reliably wakes `recv()` immediately; the owning
-        thread's `finally:` block closes the fd.
-        """
+    def sleep(self, seconds: float, key: Optional[str]) -> None:
+        if key is None:
+            time.sleep(seconds)
+            return
         with self._lock:
-            self._aborted.add(key)
-            sock = self._by_key.pop(key, None)
-        if sock is None:
-            return False
-        try:
-            sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-        return True
+            if self._lock.wait_for(lambda: key in self._aborted, timeout=seconds):
+                raise Refused("request cancelled")
 
-    def abort_all(self) -> int:
-        """Abort every currently registered in-flight socket (for fast shutdown)."""
-        with self._lock:
-            items = list(self._by_key.items())
-            self._by_key.clear()
-            for k, _ in items:
-                self._aborted.add(k)
-        for _, sock in items:
+    @staticmethod
+    def _shutdown(sockets: Iterable[socket.socket]) -> None:
+        # On Darwin, wake recv with shutdown. Only the owning thread closes the fd.
+        for sock in sockets:
             try:
                 sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-        return len(items)
+
+    def abort(self, key: str) -> bool:
+        with self._lock:
+            self._aborted.add(key)
+            sockets = self._by_key.pop(key, set())
+            self._lock.notify_all()
+        self._shutdown(sockets)
+        return bool(sockets)
+
+    def abort_all(self) -> int:
+        with self._lock:
+            sockets = [sock for group in self._by_key.values() for sock in group]
+            self._aborted.update(self._by_key)
+            self._by_key.clear()
+            self._lock.notify_all()
+        self._shutdown(sockets)
+        return len(sockets)
 
 
 _ACTIVE_SOCKETS = _ActiveSockets()
@@ -558,9 +564,8 @@ def ask_socket(
     """Send one NDJSON command and return the decoded JSON reply dict.
 
     Supports optional persistent keepalive pooling (`keepalive=True` + `pool`)
-    with automatic transparent fallback to a fresh socket if a reused connection
-    was closed by a one-shot server, `req_id` correlation, and immediate socket
-    abort via `abort_request(cancel_key)`.
+    with automatic reconnect for replay-safe requests on stale connections,
+    `req_id` correlation, and socket abort via `abort_request(cancel_key)`.
     """
     payload_obj = dict(cmd)
     if from_tag:
@@ -577,9 +582,17 @@ def ask_socket(
         payload_obj.setdefault("req_id", str(eff_req_id))
     wire = (json.dumps(payload_obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
 
+    # A dropped reply does not mean the command failed. req_id correlates replies,
+    # but Search does not deduplicate actions. Even read(diff) advances a baseline.
+    verb = payload_obj.get("do")
+    replay_safe = verb in ("a.tabs", "a.find", "a.text") or (
+        verb in ("a.console", "a.network") and not payload_obj.get("clear")
+    )
     exp_path = os.path.expanduser(socket_path)
     attempt = 0
     while True:
+        if cancel_key is not None and _ACTIVE_SOCKETS.is_aborted(cancel_key):
+            raise Refused("request cancelled")
         attempt += 1
         reused = False
         sock: Optional[socket.socket] = None
@@ -626,9 +639,9 @@ def ask_socket(
         except OSError as exc:
             if cancel_key is not None and _ACTIVE_SOCKETS.is_aborted(cancel_key):
                 raise Refused("request cancelled") from exc
-            if reused and attempt == 1:
+            if reused and replay_safe:
                 continue
-            raise SocketUnavailable(f"Search didn't answer ({exc})") from exc
+            raise SocketUnavailable(f"Search didn't answer ({exc}); outcome unknown, check before retrying") from exc
         finally:
             if cancel_key is not None:
                 _ACTIVE_SOCKETS.unregister(cancel_key, sock)
@@ -644,10 +657,10 @@ def ask_socket(
         if not raw_line.strip():
             if cancel_key is not None and _ACTIVE_SOCKETS.is_aborted(cancel_key):
                 raise Refused("request cancelled")
-            if reused and attempt == 1:
+            if reused and replay_safe:
                 # Reused keepalive socket hit peer close before replying; transparently reconnect once.
                 continue
-            raise SocketUnavailable("Search closed connection without answering")
+            raise SocketUnavailable("Search closed connection without answering; outcome unknown, check before retrying")
         break
 
     try:
@@ -1630,7 +1643,7 @@ def format_answer(verb: str, answer: Dict[str, Any], compact: bool = False) -> s
 
 
 class SnapshotCache:
-    """Thread-safe per-`(tab_id, filter, viewport_only, selector)` cache for compact `read_page` diffs."""
+    """Thread-safe per-tab and read-options cache for compact `read_page` diffs."""
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
@@ -1642,10 +1655,14 @@ class SnapshotCache:
         filter_name: str = "interactive",
         viewport_only: bool = False,
         selector: str = "",
+        coords: bool = True,
+        max_items: Optional[int] = None,
     ) -> str:
         base = str(tab_id or "__default__")
         f_norm = (filter_name or "interactive").strip().lower()
         s_norm = (selector or "").strip()
+        if not coords or max_items is not None:
+            base += f"|coords={int(coords)}|max={max_items}"
         if f_norm == "interactive" and not viewport_only and not s_norm:
             return base
         return f"{base}|f={f_norm}|vp={int(bool(viewport_only))}|s={s_norm}"
@@ -1659,8 +1676,10 @@ class SnapshotCache:
         filter_name: str = "interactive",
         viewport_only: bool = False,
         selector: str = "",
+        coords: bool = True,
+        max_items: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Compute delta against the previous snapshot for `(tab_id, filter, viewport_only, selector)`.
+        """Compute delta against the previous snapshot for matching tab and read options.
 
         Never stores synthetic `"(N offscreen elements omitted)"` lines as DOM elements.
         Auto-resets to a full snapshot when no prior entry exists or `url` changed.
@@ -1669,7 +1688,7 @@ class SnapshotCache:
 
         raw_lines = lines.splitlines() if isinstance(lines, str) else list(lines)
         cur_lines, _ = _strip_synthetic_footer(raw_lines)
-        key = self._make_key(tab_id, filter_name=filter_name, viewport_only=viewport_only, selector=selector)
+        key = self._make_key(tab_id, filter_name, viewport_only, selector, coords, max_items)
         with self._lock:
             prev = self._entries.get(key)
             self._entries[key] = (url, list(cur_lines))
@@ -1739,11 +1758,13 @@ class SnapshotCache:
         filter_name: str = "interactive",
         viewport_only: bool = False,
         selector: str = "",
+        coords: bool = True,
+        max_items: Optional[int] = None,
     ) -> None:
         """Record a baseline snapshot without computing a diff."""
         raw_lines = lines.splitlines() if isinstance(lines, str) else list(lines)
         cur_lines, _ = _strip_synthetic_footer(raw_lines)
-        key = self._make_key(tab_id, filter_name=filter_name, viewport_only=viewport_only, selector=selector)
+        key = self._make_key(tab_id, filter_name, viewport_only, selector, coords, max_items)
         with self._lock:
             self._entries[key] = (url, list(cur_lines))
 
@@ -2230,8 +2251,42 @@ class SearchClient:
         self._current_tab: Optional[str] = None
         self.snapshots = SnapshotCache()
         self._pool = _SocketPool()
+        self._workers: Dict[str, Any] = {}
+        self._parallel_inspect = False
+
+    def _executor(self, role: str) -> Any:
+        # URL workers wait for audit I/O. Separate, bounded pools prevent
+        # nested submissions from deadlocking when every URL slot is busy.
+        from concurrent.futures import ThreadPoolExecutor
+
+        with self._lock:
+            if role not in self._workers:
+                self._workers[role] = ThreadPoolExecutor(
+                    max_workers=_BROWSE_SLOTS * (2 if role == "audit" else 1),
+                    thread_name_prefix=f"search-{role}",
+                )
+            return self._workers[role]
+
+    @staticmethod
+    def _join_workers(futures: Sequence[Any], cancel_key: Optional[str]) -> None:
+        """Do not leave cancelled requests waiting behind unrelated pool work."""
+        from concurrent.futures import wait
+
+        pending = set(futures)
+        while pending:
+            if cancel_key and _ACTIVE_SOCKETS.is_aborted(cancel_key):
+                # Drain running owners before the caller closes tabs or clears the key.
+                wait([f for f in pending if not f.cancel()])
+                raise Refused("request cancelled")
+            _, pending = wait(pending, timeout=0.05 if cancel_key else None)
+        if cancel_key and _ACTIVE_SOCKETS.is_aborted(cancel_key):
+            raise Refused("request cancelled")
 
     def close_pool(self) -> None:
+        with self._lock:
+            workers, self._workers = self._workers, {}
+        for pool in workers.values():
+            pool.shutdown(wait=False)
         self._pool.close_all()
 
     def abort_request(self, cancel_key: str) -> bool:
@@ -2314,6 +2369,7 @@ class SearchClient:
         width: Optional[float] = None,
         height: Optional[float] = None,
         show: bool = False,
+        close_on_cancel: bool = False,
         remember: bool = True,
         cancel_key: Optional[str] = None,
     ) -> Dict[str, Any]:
@@ -2322,6 +2378,8 @@ class SearchClient:
         req: Dict[str, Any] = {"do": "a.open", "url": url or "about:blank"}
         if show:
             req["show"] = True
+        if close_on_cancel:
+            req["closeOnCancel"] = True
         if private:
             req["private"] = True
         if mobile:
@@ -2448,6 +2506,8 @@ class SearchClient:
         filter_name: str = "interactive",
         viewport_only: bool = False,
         selector: str = "",
+        coords: bool = True,
+        max_items: Optional[int] = None,
         diff: bool = False,
         seed: bool = False,
         scoped: bool = False,
@@ -2495,6 +2555,8 @@ class SearchClient:
                 filter_name=filter_name,
                 viewport_only=viewport_only,
                 selector=selector,
+                coords=coords,
+                max_items=max_items,
             )
             out["diff"] = delta
             if delta["is_diff"]:
@@ -2512,6 +2574,8 @@ class SearchClient:
                     filter_name=filter_name,
                     viewport_only=viewport_only,
                     selector=selector,
+                    coords=coords,
+                    max_items=max_items,
                 )
         return out
 
@@ -2568,6 +2632,8 @@ class SearchClient:
             filter_name=eff_filter,
             viewport_only=eff_vp,
             selector=selector or "",
+            coords=not compact if coords is None else bool(coords),
+            max_items=req.get("max"),
             diff=diff,
             seed=should_seed,
             scoped=is_scoped,
@@ -3229,6 +3295,8 @@ class SearchClient:
                 filter_name=eff_filter,
                 viewport_only=eff_vp,
                 selector=str(norm.get("selector") or ""),
+                coords=meta.get("coords", not meta.get("compact")),
+                max_items=norm.get("max"),
                 diff=is_diff,
                 seed=bool(not is_diff and not is_scoped and tid is not None),
                 scoped=is_scoped,
@@ -3472,7 +3540,7 @@ class SearchClient:
                     if not _flush_chunk(chunk):
                         return
                     chunk = []
-                    time.sleep(norm["seconds"])
+                    _ACTIVE_SOCKETS.sleep(norm["seconds"], cancel_key)
                     executed.append((idx, norm, {"ok": True, "slept": norm["seconds"]}))
                     continue
                 if verb == "open":
@@ -3519,7 +3587,7 @@ class SearchClient:
             ):
                 norm0 = normalized[0]
                 if norm0["_verb"] == "sleep":
-                    time.sleep(norm0["seconds"])
+                    _ACTIVE_SOCKETS.sleep(norm0["seconds"], cancel_key)
                     executed.append((0, norm0, {"ok": True, "slept": norm0["seconds"]}))
                 else:
                     wire0 = _strip_internal(norm0)
@@ -3769,6 +3837,47 @@ class SearchClient:
 
     # MARK: - High-Level One-Shot & Parallel `browse()`
 
+    def audit(
+        self,
+        tab_id: Optional[str] = None,
+        *,
+        browsing: bool = False,
+        cancel_key: Optional[str] = None,
+        **read_options: Any,
+    ) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
+        """Read the page and error logs from one pinned tab, even if current_tab changes."""
+        pinned = self._resolve_tab(tab_id, remember=not browsing)
+        with self._lock:
+            # Browse already has a fresh tab. For standalone inspection, first
+            # measure a serial call to avoid thread overhead on fast connections.
+            parallel = bool(pinned) and (browsing or self._parallel_inspect)
+        start = time.monotonic()
+        common = dict(remember=False, cancel_key=cancel_key)
+        read_options.setdefault("seed_cache", not browsing)
+        if parallel:
+            pool = self._executor("audit")
+            console = pool.submit(self.console, pinned, only_errors=True, limit=50, **common)
+            network = pool.submit(self.network, pinned, failed_only=True, limit=50, **common)
+            try:
+                page = self.read(pinned, **read_options, **common)
+            finally:
+                # A failed read must not race the caller's tab cleanup.
+                self._join_workers((console, network), cancel_key)
+            logs, requests = console.result(), network.result()
+        else:
+            page = self.read(pinned, **read_options, **common)
+            target = page.get("tab") or pinned
+            if not target:
+                raise Refused("audit: Search did not identify the tab")
+            logs = self.console(target, only_errors=True, limit=50, **common)
+            requests = self.network(target, failed_only=True, limit=50, **common)
+        if not browsing:
+            # Hysteresis avoids switching back and forth around the cutoff.
+            elapsed = time.monotonic() - start
+            with self._lock:
+                self._parallel_inspect = elapsed >= (0.0005 if parallel else 0.0015)
+        return page, logs, requests
+
     def _browse_one(
         self,
         url: str,
@@ -3808,6 +3917,7 @@ class SearchClient:
             mobile=mobile,
             width=width,
             height=height,
+            close_on_cancel=not keep_open,
             remember=should_remember,
             cancel_key=cancel_key,
         )
@@ -3816,6 +3926,13 @@ class SearchClient:
             raise Refused(f"failed to open tab for {url}")
 
         try:
+            if opened.get("failure"):
+                error = str(opened["failure"])
+                return {
+                    "ok": False, "url": url, "mode": mode, "failure": error,
+                    "error": error, "text": f"ERROR ({url}): {error}",
+                    "tab_id": tid if keep_open else None, "kept_open": keep_open,
+                }
             if wait is not None:
                 if isinstance(wait, bool):
                     raise Refused("browse wait cannot be a boolean; use a dict, selector string, or finite seconds")
@@ -3835,7 +3952,7 @@ class SearchClient:
                     self.wait_for(tab_id=tid, selector=wait, remember=should_remember, cancel_key=cancel_key)
                 elif isinstance(wait, (int, float)):
                     secs = _parse_finite_float(wait, "wait", min_value=0.0)
-                    time.sleep(min(MAX_SLEEP_SECONDS, secs))
+                    _ACTIVE_SOCKETS.sleep(min(MAX_SLEEP_SECONDS, secs), cancel_key)
                 else:
                     raise Refused("browse wait must be a dict, selector string, or finite seconds")
 
@@ -3847,8 +3964,6 @@ class SearchClient:
                 "tab_id": tid if keep_open else None,
                 "kept_open": keep_open,
             }
-            if opened.get("failure"):
-                result["failure"] = opened["failure"]
             if opened.get("timeout"):
                 result["timeout"] = True
 
@@ -3898,43 +4013,12 @@ class SearchClient:
                 result["text"] = format_answer("js", r)
 
             elif mode == "audit":
-                from concurrent.futures import ThreadPoolExecutor
-
-                with ThreadPoolExecutor(max_workers=3) as pool:
-                    fut_read = pool.submit(
-                        self.read,
-                        tab_id=tid,
-                        filter=filter,
-                        ref=ref,
-                        selector=selector,
-                        max_items=max_items,
-                        viewport_only=viewport_only,
-                        coords=coords,
-                        compact=compact,
-                        remember=should_remember,
-                        seed_cache=should_seed_kept,
-                        cancel_key=cancel_key,
-                    )
-                    fut_console = pool.submit(
-                        self.console,
-                        tab_id=tid,
-                        only_errors=True,
-                        limit=50,
-                        remember=should_remember,
-                        cancel_key=cancel_key,
-                    )
-                    fut_network = pool.submit(
-                        self.network,
-                        tab_id=tid,
-                        failed_only=True,
-                        limit=50,
-                        remember=should_remember,
-                        cancel_key=cancel_key,
-                    )
-                    r_read = fut_read.result()
-                    r_console = fut_console.result()
-                    r_network = fut_network.result()
-
+                r_read, r_console, r_network = self.audit(
+                    tab_id=tid, filter=filter, ref=ref, selector=selector,
+                    max_items=max_items, viewport_only=viewport_only, coords=coords,
+                    compact=compact, browsing=True, seed_cache=should_seed_kept,
+                    cancel_key=cancel_key,
+                )
                 page_text = truncate_text(r_read.get("page", ""), max_chars)
                 result["page"] = page_text
                 result["count"] = r_read.get("count", 0)
@@ -3986,6 +4070,8 @@ class SearchClient:
             else:
                 raise Refused(f"browse: unknown mode “{mode}” (expected read|text|reader|js|audit|shot|capture)")
 
+            if result.get("timeout"):
+                result["text"] += "\n(still loading)"
             return result
         finally:
             if not keep_open:
@@ -4054,8 +4140,6 @@ class SearchClient:
                 raise Refused("browse wait must be a dict, selector string, or finite seconds")
 
         if urls is not None:
-            from concurrent.futures import ThreadPoolExecutor
-
             if isinstance(urls, (str, bytes)) or not isinstance(urls, Iterable):
                 raise Refused("urls must be a list of URL strings")
             url_list = [str(u) for u in urls if u]
@@ -4105,10 +4189,23 @@ class SearchClient:
                         "text": f"ERROR ({target_url}): {exc}",
                     }
 
-            with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                futures = [pool.submit(_run_one, i, u) for i, u in enumerate(url_list)]
-                for fut in futures:
-                    fut.result()
+            # Only queue one runner per requested slot, not one future per URL.
+            jobs = iter(enumerate(url_list))
+            jobs_lock = threading.Lock()
+
+            def _run_slot() -> None:
+                while not cancel_key or not _ACTIVE_SOCKETS.is_aborted(cancel_key):
+                    with jobs_lock:
+                        job = next(jobs, None)
+                    if job is None:
+                        return
+                    _run_one(*job)
+
+            pool = self._executor("browse")
+            futures = [pool.submit(_run_slot) for _ in range(max_workers)]
+            self._join_workers(futures, cancel_key)
+            for fut in futures:
+                fut.result()
 
             final_results = [r for r in results if r is not None]
             sections = [

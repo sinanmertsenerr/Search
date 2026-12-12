@@ -1220,11 +1220,7 @@ def _call_impl(
         if keep_open and res.get("tab_id"):
             _set_current(cli, res["tab_id"])
             out = f"tabId: {res['tab_id']}\n{out}" if out else f"tabId: {res['tab_id']}"
-        if res.get("failure"):
-            out += f"\nfailed: {res['failure']}"
-        if res.get("timeout"):
-            out += "\n(still loading)"
-        return [text(out)], False
+        return [text(out)], not res["ok"]
 
     if name == "web_run":
         raw_steps = args.get("steps")
@@ -1347,15 +1343,13 @@ def _call_impl(
             )
             return [text(_maybe_spill(a.get("text", "no requests"), max_chars))], False
         if mode == "audit":
-            r_read = cli.read(
+            r_read, r_con, r_net = cli.audit(
                 tab_id=tid,
                 selector=args.get("selector"),
                 viewport_only=True if args.get("viewport_only") is None else bool(args["viewport_only"]),
                 coords=False if args.get("coords") is None else bool(args["coords"]),
                 cancel_key=cancel_key,
             )
-            r_con = cli.console(tab_id=tid, only_errors=True, limit=50, cancel_key=cancel_key)
-            r_net = cli.network(tab_id=tid, failed_only=True, limit=50, cancel_key=cancel_key)
             summary = "\n".join([
                 r_read.get("page", ""),
                 f"\n--- Console errors ({r_con['count']}) ---\n{r_con['text']}",
@@ -1496,17 +1490,13 @@ def _call_impl(
                 for idx, item in enumerate(res.get("results") or [], 1):
                     tid_note = f" (tabId: {item['tab_id']})" if item.get("tab_id") else ""
                     sections.append(f"=== [{idx}/{res['count']}] {item['url']}{tid_note} ===\n{item.get('text', '')}")
-                return [text("\n\n".join(sections))], False
-            return [text(res.get("text", ""))], False
+                return [text("\n\n".join(sections))], not res["ok"]
+            return [text(res.get("text", ""))], not res["ok"]
         out = res.get("text", "")
         if keep_open and res.get("tab_id"):
             _set_current(cli, res["tab_id"])
             out = f"tabId: {res['tab_id']}\n{out}" if out else f"tabId: {res['tab_id']}"
-        if res.get("failure"):
-            out += f"\nfailed: {res['failure']}"
-        if res.get("timeout"):
-            out += "\n(still loading)"
-        return [text(out)], False
+        return [text(out)], not res["ok"]
 
     if name == "batch":
         steps = args.get("steps")
@@ -2032,7 +2022,7 @@ def _call_impl(
         if action == "wait":
             raw_dur = 1.0 if args.get("duration") is None else args["duration"]
             dur = _finite_number(raw_dur, "duration", minimum=0.0)
-            time.sleep(min(30.0, dur))
+            _sc._ACTIVE_SOCKETS.sleep(min(30.0, dur), cancel_key)
             return [text("waited")], False
 
         raise Refused(f"unknown action {action}")
@@ -2250,7 +2240,9 @@ def main(argv: Optional[List[str]] = None) -> None:
         if live:
             _, still_running = _wait_futures(live, timeout=max(0.1, SHUTDOWN_GRACE_SECONDS))
             if still_running:
-                _sc._ACTIVE_SOCKETS.abort_all()
+                with _inflight_lock:
+                    for key in _inflight.values():
+                        _sc._ACTIVE_SOCKETS.abort(key)
                 _wait_futures(still_running, timeout=0.5)
         try:
             _active_client().close_pool()

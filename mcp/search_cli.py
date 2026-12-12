@@ -281,30 +281,6 @@ def _sync_state_from_client(client: sc.SearchClient, state: Dict[str, Any]) -> N
     state["snapshots"] = snaps
 
 
-def _seed_snapshot(
-    client: sc.SearchClient,
-    tab_id: Optional[str],
-    page_text: str,
-    *,
-    filter_name: str = "interactive",
-    viewport_only: bool = False,
-    selector: str = "",
-) -> None:
-    """Seed SnapshotCache baseline from a non-diff `read` so the next `--diff` works."""
-    if not page_text:
-        return
-    url, _, elem_lines = sc.parse_read_page(page_text)
-    key = str(tab_id or client.current_tab or "__default__")
-    client.snapshots.seed(
-        key,
-        url,
-        elem_lines,
-        filter_name=filter_name,
-        viewport_only=viewport_only,
-        selector=selector,
-    )
-
-
 # MARK: - Pull-Model Spill-to-Disk
 
 
@@ -484,13 +460,11 @@ def _cmd_fetch(client: sc.SearchClient, args: argparse.Namespace, state: Dict[st
     )
     if args.keep_open and res.get("tab_id"):
         client.current_tab = res["tab_id"]
-        if mode in ("read", "audit") and not args.selector and res.get("page"):
-            _seed_snapshot(client, res["tab_id"], res["page"], filter_name=filt, viewport_only=vp)
 
     text = res.get("text", "")
     if args.keep_open and res.get("tab_id"):
         text = f"{text}\n[kept open: tab_id={res['tab_id']}]" if text else f"[kept open: tab_id={res['tab_id']}]"
-    return res, text, 0
+    return res, text, 0 if res["ok"] else 1
 
 
 def _read_urls_from_stream(stream: Any) -> List[str]:
@@ -699,9 +673,6 @@ def _cmd_read(client: sc.SearchClient, args: argparse.Namespace, state: Dict[str
     # Only remember explicit tab_id; never hijack active session tab with user's front tab.
     if tid:
         client.current_tab = tid
-    resolved_tid = res.get("tab") or tid or client.current_tab
-    if not args.diff and not args.ref and not args.selector and res.get("page"):
-        _seed_snapshot(client, resolved_tid, res["page"], filter_name=filt, viewport_only=vp)
     text = sc.format_answer("read", res)
     return res, text, 0
 
