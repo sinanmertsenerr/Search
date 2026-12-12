@@ -31,9 +31,16 @@ struct Bookmark: Codable, Identifiable, Hashable {
 
 @MainActor
 final class Bookmarks: ObservableObject {
-    @Published private(set) var roots: [Bookmark] = []
+    @Published private(set) var roots: [Bookmark] = [] {
+        didSet { cachedPlaces = nil }
+    }
 
-    init() { load() }
+    private let file: URL?
+
+    init(file: URL? = Store.file("bookmarks.json")) {
+        self.file = file
+        load()
+    }
 
     var isEmpty: Bool { roots.isEmpty }
 
@@ -52,10 +59,33 @@ final class Bookmarks: ObservableObject {
         }
     }
 
-    /// Every site in the list, folders opened, titles and all — for the
-    /// address field, which offers them as well as the history.
-    static func sites(_ nodes: [Bookmark]) -> [Bookmark] {
-        nodes.flatMap { $0.isFolder ? sites($0.children ?? []) : [$0] }
+    typealias Places = [String: (title: String, url: URL)]
+    private var cachedPlaces: Places?
+
+    /// Build once on demand after an edit or import. Walk in display
+    /// order so the first bookmark for a page supplies its title.
+    var suggestionPlaces: Places {
+        if let cachedPlaces { return cachedPlaces }
+        let places = Self.index(roots)
+        cachedPlaces = places
+        return places
+    }
+
+    static func index(_ roots: [Bookmark]) -> Places {
+        var places: Places = [:]
+        func visit(_ nodes: [Bookmark]) {
+            for node in nodes {
+                if let raw = node.url {
+                    guard let url = URL(string: raw) else { continue }
+                    let key = History.key(for: url)
+                    if places[key] == nil { places[key] = (node.title, url) }
+                } else if let children = node.children {
+                    visit(children)
+                }
+            }
+        }
+        visit(roots)
+        return places
     }
 
     /// Every folder in the tree, each with how deep it sits — for "move to
@@ -166,10 +196,6 @@ final class Bookmarks: ObservableObject {
         save()
     }
 
-    // MARK: - the file
-
-    private static var file: URL { Store.file("bookmarks.json") }
-
     // MARK: - for extensions
 
     /// A page or a folder filed under `parent`, or at the top level for nil
@@ -213,18 +239,20 @@ final class Bookmarks: ObservableObject {
         }
     }
 
+    // MARK: - the file
+
     private func load() {
-        guard let data = try? Data(contentsOf: Bookmarks.file) else { return }
+        guard let file, let data = try? Data(contentsOf: file) else { return }
         guard let list = try? JSONDecoder().decode([Bookmark].self, from: data) else {
-            Store.quarantine(Bookmarks.file)
+            Store.quarantine(file)
             return
         }
         roots = list
     }
 
     private func save() {
+        guard let file else { return }
         let snapshot = roots
-        let file = Bookmarks.file
         DispatchQueue.global(qos: .utility).async {
             guard let data = try? JSONEncoder().encode(snapshot) else { return }
             try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)

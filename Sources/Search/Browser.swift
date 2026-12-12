@@ -10,6 +10,8 @@ import Combine
 final class Browser: NSObject, ObservableObject {
     @Published private(set) var tabs: [Tab] = [] {
         didSet {
+            pinCounts = nil
+            groupAvailable = nil
             // A closed tab's question goes with it.
             if !asks.isEmpty { refreshAsking() }
             // And a group's last tab, the group.
@@ -719,17 +721,36 @@ final class Browser: NSObject, ObservableObject {
     @Published var editingPin: Tab.ID?
 
     /// The groups of the row on screen, in the order they are drawn.
-    @Published var groups: [TabGroup] = []
+    @Published var groups: [TabGroup] = [] {
+        didSet { groupAvailable = nil }
+    }
     /// Groups just closed, each while its line offers Undo.
     @Published private(set) var closedGroups: [ClosedGroup] = []
     /// The group whose name is being typed.
     @Published var editingGroup: TabGroup.ID?
 
-    var pinnedCount: Int { tabs.filter { $0.place == .essential }.count }
+    // Every change of place publishes the row, even if its order didn't
+    // change (see put). A selection or a resize needn't scan it again.
+    private var pinCounts: (essential: Int, kept: Int)?
+    private var counts: (essential: Int, kept: Int) {
+        if let pinCounts { return pinCounts }
+        var result = (essential: 0, kept: 0)
+        for tab in tabs {
+            switch tab.place {
+            case .essential: result.essential += 1
+            case .kept: result.kept += 1
+            case .loose: break
+            }
+        }
+        pinCounts = result
+        return result
+    }
+
+    var pinnedCount: Int { counts.essential }
 
     /// The tabs pinned as lines in the column, which come straight after the
     /// squares in the row.
-    var keptCount: Int { tabs.filter { $0.place == .kept }.count }
+    var keptCount: Int { counts.kept }
 
     /// The three blocks the row is made of, in this order: the squares (the
     /// Essentials), the lines pinned under them, and the rest. Which one a
@@ -742,8 +763,13 @@ final class Browser: NSObject, ObservableObject {
 
     /// Where a block sits in the row.
     func block(_ place: Place) -> Range<Int> {
-        let start = tabs.filter { $0.place < place }.count
-        return start..<(start + tabs.filter { $0.place == place }.count)
+        let pins = counts
+        let loose = pins.essential + pins.kept
+        switch place {
+        case .essential: return 0..<pins.essential
+        case .kept: return pins.essential..<loose
+        case .loose: return loose..<tabs.count
+        }
     }
 
     /// A row in the order the blocks keep. Every change here keeps that
@@ -938,15 +964,20 @@ final class Browser: NSObject, ObservableObject {
         return TabGroup.site(of: tab.pending ?? tab.address)
     }
 
+    private var groupAvailable: Bool?
+
     /// Whether Group has anything to do: a site with two tabs out, or with
     /// one and a group of its own to go to. A site's one tab stays where it
     /// is, as a group of one would only lengthen the column by a line.
     var canGroup: Bool {
+        if let groupAvailable { return groupAvailable }
         var seen = Set(groups.map(\.site))
-        for tab in tabs {
-            if let site = groupingSite(of: tab), !seen.insert(site).inserted { return true }
+        let available = tabs.contains { tab in
+            guard let site = groupingSite(of: tab) else { return false }
+            return !seen.insert(site).inserted
         }
-        return false
+        groupAvailable = available
+        return available
     }
 
     /// Group, beside Clear: every ordinary tab into the group of its site,
@@ -2547,9 +2578,10 @@ final class Browser: NSObject, ObservableObject {
         tab.delegate = self
         // Group availability must track pages outside the lazy sidebar too.
         tab.onSiteChange = { [weak self] tab in
-            guard let self, prefs.sidebar, prefs.tabGroups, tab.place == .loose, tab.group == nil,
-                  !tab.shy, !tab.bench else { return }
-            objectWillChange.send()
+            guard let self, tab.place == .loose, tab.group == nil, !tab.shy, !tab.bench else { return }
+            // A hidden sidebar can come back after a background navigation.
+            groupAvailable = nil
+            if prefs.sidebar && prefs.tabGroups { objectWillChange.send() }
         }
         tab.onWholeWindow = { [weak self] tab, on in self?.wholeWindow(tab, on) }
         // The window hears the browser, not each tab: a page giving the screen
@@ -2771,7 +2803,7 @@ final class Browser: NSObject, ObservableObject {
         let places = history.suggestions(
             for: typed,
             limit: tabbing ? 5 - open.count : 3,
-            bookmarks: Bookmarks.sites(bookmarks.roots)
+            bookmarks: bookmarks.suggestionPlaces
         )
         var list = open + places.filter { place in !open.contains { $0.url == place.url } }
         // Last in the list, and only when what was typed cannot be a place.

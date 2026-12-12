@@ -26,10 +26,12 @@ struct TabBar: View {
         // riding at the very top of the strip while the traffic lights centre
         // themselves halfway down it.
         GeometryReader { geo in
+            let strip = measure(in: geo.size.width)
+            let visibleWidth = making ? min(540, room(in: geo.size.width)) : strip.run
             ZStack(alignment: .leading) {
                 // The empty half of the strip is what you grab to move the
                 // window; the tabs keep the run they sit on.
-                DragStrip(reserved: Metrics.lights + dot + (making ? min(540, room(in: geo.size.width)) : run(in: geo.size.width)) + Metrics.tabGap + Metrics.plusWidth, trailing: Metrics.helm + (browser.prefs.showsGhostMenu ? Metrics.ghostDoor : 0) + 26 + 24)
+                DragStrip(reserved: Metrics.lights + dot + visibleWidth + Metrics.tabGap + Metrics.plusWidth, trailing: Metrics.helm + (browser.prefs.showsGhostMenu ? Metrics.ghostDoor : 0) + 26 + 24)
                 // And the corner the lights sit in, which is title bar too —
                 // the one stretch left to take hold of when tabs fill the row.
                 DragStrip()
@@ -56,18 +58,17 @@ struct TabBar: View {
                         } else {
                             ScrollViewReader { reader in
                                 ScrollView(.horizontal, showsIndicators: false) {
-                                    let each = width(in: geo.size.width)
                                     LazyHStack(spacing: Metrics.tabGap) {
                                         ForEach(Array(browser.tabs.enumerated()), id: \.element.id) { index, tab in
                                             // A pinned square moves among pinned squares, a title
                                             // among titles: each has its own stride.
-                                            let step = (tab.pin != nil ? size.pinWidth : each) + Metrics.tabGap
+                                            let step = (tab.pin != nil ? size.pinWidth : strip.each) + Metrics.tabGap
                                             TabPill(
                                                 browser: browser,
                                                 prefs: browser.prefs,
                                                 tab: tab,
                                                 live: tab.id == browser.activeID,
-                                                width: each,
+                                                width: strip.each,
                                                 room: geo.size.width - Metrics.lights - 12,
                                                 pill: pill,
                                                 close: { browser.close(tab, asking: true) }
@@ -80,11 +81,11 @@ struct TabBar: View {
                                     }
                                     .frame(height: Metrics.strip)
                                 }
-                                .scrollDisabled(!overflowing(in: geo.size.width))
-                                .frame(width: run(in: geo.size.width))
-                                .onAppear { reveal(reader, in: geo.size.width) }
-                                .onChange(of: overflowing(in: geo.size.width)) { _, _ in reveal(reader, in: geo.size.width) }
-                                .onChange(of: browser.activeID) { _, _ in reveal(reader, in: geo.size.width, gliding: true) }
+                                .scrollDisabled(!strip.overflowing)
+                                .frame(width: strip.run)
+                                .onAppear { reveal(reader, overflowing: strip.overflowing) }
+                                .onChange(of: strip.overflowing) { _, _ in reveal(reader, overflowing: strip.overflowing) }
+                                .onChange(of: browser.activeID) { _, _ in reveal(reader, overflowing: strip.overflowing, gliding: true) }
                             }
                                 .offset(y: browser.spaceSwipe)
                         }
@@ -97,7 +98,7 @@ struct TabBar: View {
                                 .offset(y: browser.spaceSwipe + Metrics.strip)
                         }
                     }
-                    .frame(width: making ? min(540, room(in: geo.size.width)) : run(in: geo.size.width), height: Metrics.strip, alignment: .leading)
+                    .frame(width: visibleWidth, height: Metrics.strip, alignment: .leading)
                     // Only up and down: a neighbour's row may run wider than this one.
                     .mask(Rectangle().frame(width: 4000, height: Metrics.strip))
 
@@ -221,8 +222,8 @@ struct TabBar: View {
     /// Brings the tab you are on into view once the run scrolls: at once
     /// when the window first shows it, on the strip's spring when you pick
     /// another. A turn of the run loop later, so the run has been laid out.
-    private func reveal(_ reader: ScrollViewProxy, in strip: CGFloat, gliding: Bool = false) {
-        guard overflowing(in: strip), let id = browser.activeID else { return }
+    private func reveal(_ reader: ScrollViewProxy, overflowing: Bool, gliding: Bool = false) {
+        guard overflowing, let id = browser.activeID else { return }
         DispatchQueue.main.async {
             if gliding {
                 withAnimation(Motion.glide) { reader.scrollTo(id) }
@@ -232,28 +233,20 @@ struct TabBar: View {
         }
     }
 
-    /// How wide the run of tabs is: as wide as the tabs while they fit, as
-    /// wide as the room there is once they don't.
-    private func run(in strip: CGFloat) -> CGFloat {
-        min(content(in: strip), room(in: strip))
-    }
-
-    private func overflowing(in strip: CGFloat) -> Bool {
-        content(in: strip) > room(in: strip) + 0.5
-    }
-
-    /// Everything in the run at the width the tabs get — and the address
-    /// field's width for a tab being edited, which grows to take it.
-    private func content(in strip: CGFloat) -> CGFloat {
-        let each = width(in: strip)
-        let pinned = CGFloat(browser.pinnedCount)
+    /// The drag region, scroll view and selection all use the same
+    /// measurements, including the extra width of an edited tab.
+    private func measure(in strip: CGFloat) -> (each: CGFloat, run: CGFloat, overflowing: Bool) {
+        let pins = browser.pinnedCount
+        let each = width(in: strip, pinned: pins, count: browser.tabs.count)
+        let pinned = CGFloat(pins)
         let loose = CGFloat(browser.tabs.count) - pinned
         var total = pinned * size.pinWidth + loose * each
             + CGFloat(max(0, browser.tabs.count - 1)) * Metrics.tabGap
         if let id = browser.editingTab, let tab = browser.tabs.first(where: { $0.id == id }) {
             total += min(340, strip - Metrics.lights - 12) - (tab.pin != nil ? size.pinWidth : each)
         }
-        return total
+        let available = room(in: strip)
+        return (each, min(total, available), total > available + 0.5)
     }
 
     /// The strip, less the lights, the plus, the doors at the far end and
@@ -272,10 +265,6 @@ struct TabBar: View {
     /// title they show their mark alone (Metrics.tabTitled), down to the
     /// mark and its air. Past that, the run scrolls. The pinned squares take
     /// their room off the top.
-    private func width(in strip: CGFloat) -> CGFloat {
-        width(in: strip, pinned: browser.pinnedCount, count: browser.tabs.count)
-    }
-
     private func width(in strip: CGFloat, pinned pins: Int, count: Int) -> CGFloat {
         let pinned = CGFloat(pins)
         let loose = CGFloat(count) - pinned

@@ -34,7 +34,7 @@ struct HistoryTests {
         let results = try #require(URL(string: "https://www.google.com/search?q=library"))
         history.take(results, title: "Library", count: 500, last: now)
         let saved = Bookmark.site("Saved", try #require(URL(string: "https://example.org/25")))
-        let matches = history.suggestions(for: "library", limit: 3, bookmarks: [saved])
+        let matches = history.suggestions(for: "library", limit: 3, bookmarks: Bookmarks.index([saved]))
         #expect(matches.map(\.title) == ["Library 25", "Library 50", "Library 49"])
         #expect(history.suggestions(for: "library", limit: 0).isEmpty)
     }
@@ -66,11 +66,11 @@ struct HistoryTests {
     @Test func suggestionsIncludeUnvisitedBookmarksAndDecodeEscapes() throws {
         let page = try #require(URL(string: "https://example.org/istanbul%20guide"))
         let bookmark = Bookmark.site("Travel", page)
-        let hits = history.suggestions(for: "guide istanbul", bookmarks: [bookmark])
+        let hits = history.suggestions(for: "guide istanbul", bookmarks: Bookmarks.index([bookmark]))
         #expect(hits.map(\.url) == [page])
         #expect(hits.first?.kind == .bookmark)
         history.take(page, title: "Travel", count: 2, last: Date())
-        let visited = history.suggestions(for: "guide istanbul", bookmarks: [bookmark])
+        let visited = history.suggestions(for: "guide istanbul", bookmarks: Bookmarks.index([bookmark]))
         #expect(visited.map(\.url) == [page])
         #expect(visited.first?.kind == .visited)
     }
@@ -89,5 +89,48 @@ struct HistoryTests {
             }
         }
         #expect(shapes == ["day", "true-false", "false-true", "day", "true-true"])
+    }
+
+    @Test func hostRankingKeepsBoundariesAndPrefixPriority() throws {
+        let now = Date()
+        for host in ["forzxy.invalid", "example.invalid", "sub.zxy.invalid", "zxy.invalid"] {
+            let url = try #require(URL(string: "https://\(host)/path"))
+            history.take(url, title: host == "example.invalid" ? "Zxy" : "", count: 1, last: now)
+        }
+        let result = history.suggestions(for: "zxy")
+        #expect(result.compactMap { $0.url.host() } == [
+            "zxy.invalid", "sub.zxy.invalid", "example.invalid", "forzxy.invalid"
+        ])
+        #expect(!history.suggestions(for: "z").contains { $0.url.host() == "forzxy.invalid" })
+        #expect(history.suggestions(for: "zx").contains { $0.url.host() == "forzxy.invalid" })
+        #expect(!history.suggestions(for: "at").contains { $0.url.host() == "forzxy.invalid" })
+    }
+
+    @Test func bookmarkIndexTracksNestedEditsAndDuplicateRemoval() throws {
+        let bookmarks = Bookmarks(file: nil)
+        let url = try #require(URL(string: "https://example.org/page"))
+        let first = Bookmark.site("Initial", url)
+        let duplicate = Bookmark.site("Second", url)
+        bookmarks.take([.folder("Folder", [.folder("Inner", [first])]), duplicate], from: "Fixture")
+        let key = History.key(for: url)
+        #expect(bookmarks.suggestionPlaces.count == 1)
+        #expect(bookmarks.suggestionPlaces[key]?.title == "Initial")
+        bookmarks.update(first.id, title: "Updated", url: nil)
+        #expect(bookmarks.suggestionPlaces[key]?.title == "Updated")
+        bookmarks.remove(first.id)
+        #expect(bookmarks.suggestionPlaces[key]?.title == "Second")
+        bookmarks.update(duplicate.id, title: nil, url: "https://example.org/moved")
+        #expect(bookmarks.suggestionPlaces[key] == nil)
+        #expect(bookmarks.suggestionPlaces["example.org/moved"]?.title == "Second")
+        bookmarks.remove(duplicate.id)
+        #expect(bookmarks.suggestionPlaces.isEmpty)
+    }
+
+    @Test func unicodeQueriesKeepAccentFolding() throws {
+        let url = try #require(URL(string: "https://example.org/guide"))
+        history.take(url, title: "Çağrı İstanbul 東京", count: 1, last: Date())
+        for query in ["ÇAĞRI", "cagri", "i̇stanbul", "東京", "İstanbul çağrı"] {
+            #expect(history.suggestions(for: query).first?.url == url)
+        }
     }
 }

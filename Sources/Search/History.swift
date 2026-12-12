@@ -152,8 +152,6 @@ final class History: ObservableObject {
     /// against the title it was made from, the one part of a place that
     /// changes.
     private var folded: [String: (title: String, text: [UInt8])] = [:]
-    /// See `places(of:)`.
-    private var marked: (from: [Bookmark], places: [String: (title: String, url: URL)])?
     private var saving = false
 
     private let file: URL?
@@ -343,7 +341,7 @@ final class History: ObservableObject {
     /// often and recently beats one you saw once in March. A bookmark is a
     /// place kept on purpose: a step ahead of one that matches as well, and
     /// offered even before it has been visited from here.
-    func suggestions(for typed: String, limit: Int = 5, bookmarks: [Bookmark] = []) -> [Suggestion] {
+    func suggestions(for typed: String, limit: Int = 5, bookmarks kept: Bookmarks.Places = [:]) -> [Suggestion] {
         let needle = strip(typed)
         // An empty field proposes nothing. A list of guesses in front of
         // someone who has not yet said what they want is noise, and it is in
@@ -352,7 +350,7 @@ final class History: ObservableObject {
 
         let words = Words(needle)
         let now = Date()
-        let kept = places(of: bookmarks)
+        let ascii = needle.utf8.allSatisfy { $0 < 128 } ? Array(needle.utf8) : nil
         // The field shows only a handful of places. Keep that many in
         // order and parse a URL only if it can enter the list. Equal scores
         // prefer shorter keys, then the original traversal order.
@@ -373,19 +371,19 @@ final class History: ObservableObject {
         }
 
         for visit in visits.values {
-            guard let rank = rank(visit.key, visit.title, needle, words) else { continue }
+            guard let rank = rank(visit.key, visit.title, needle, words, ascii) else { continue }
             let score = rank + 4 + standing(visit, now: now) + (kept[visit.key] == nil ? 0 : 1)
             offer(visit.key, visit.title, .visited, score, URL(string: visit.url))
         }
 
         for (key, bookmark) in kept where visits[key] == nil {
-            guard let rank = rank(key, bookmark.title, needle, words) else { continue }
+            guard let rank = rank(key, bookmark.title, needle, words, ascii) else { continue }
             offer(key, bookmark.title, .bookmark, rank + 5, bookmark.url)
         }
 
         // Only where memory has nothing to offer.
         for (key, title) in History.known where visits[key] == nil && kept[key] == nil {
-            guard let rank = rank(key, title, needle, words) else { continue }
+            guard let rank = rank(key, title, needle, words, ascii) else { continue }
             offer(key, title, .known, rank, URL(string: "https://" + key))
         }
         return best.map(\.place)
@@ -416,35 +414,51 @@ final class History: ObservableObject {
     /// middle of a host; a word buried inside a longer one last. "blog" can
     /// find six articles from three sites this way, but only below every
     /// site called blog-something.
-    private func rank(_ key: String, _ title: String, _ needle: String, _ words: Words) -> Double? {
+    private func rank(_ key: String, _ title: String, _ needle: String, _ words: Words,
+                      _ ascii: [UInt8]?) -> Double? {
         if key.hasPrefix(needle) { return 6 }
-        // Read in place: this runs for every place in the history on every
-        // key, and splitting each key into new strings was most of its cost.
-        let host = key[..<(key.firstIndex(of: "/") ?? key.endIndex)]
-        // "hub" finding github.com, once the "git" has been skipped.
-        if let dot = host.firstIndex(of: "."), host[host.index(after: dot)...].hasPrefix(needle) { return 3 }
+        let host = Self.hostMatch(key, needle, ascii)
+        if host == .afterDot { return 3 }
         let fit = words.isLetters ? nil : words.fit(in: text(key, title))
         if fit == .starts { return 2.5 }
-        // Only from two letters up. A single letter matching anywhere inside
-        // a name turns "x" into example.com and netflix.com, which is not what
-        // anybody meant by it.
-        if needle.count >= 2, host.contains(needle) { return 2 }
+        if host == .inside { return 2 }
         return fit == .inside ? 1 : nil
     }
 
-    /// The bookmarks by the place each one is, the first of any two that are
-    /// the same place. Worked out again when the bookmarks change, not on
-    /// every key: an imported list can run to thousands.
-    private func places(of bookmarks: [Bookmark]) -> [String: (title: String, url: URL)] {
-        if let marked, marked.from == bookmarks { return marked.places }
-        var places: [String: (title: String, url: URL)] = [:]
-        for bookmark in bookmarks {
-            guard let url = bookmark.url.flatMap(URL.init(string:)) else { continue }
-            let key = History.key(for: url)
-            if places[key] == nil { places[key] = (bookmark.title, url) }
+    private enum HostMatch { case afterDot, inside, absent }
+
+    /// The key is already lowercase. ASCII hosts can be read in place,
+    /// without walking Swift characters twice per history entry. Preserve
+    /// canonical equivalence for international names and queries.
+    private static func hostMatch(_ key: String, _ needle: String, _ ascii: [UInt8]?) -> HostMatch {
+        if let ascii,
+           let result = key.utf8.withContiguousStorageIfAvailable({ asciiHost($0, needle: ascii) }),
+           let match = result {
+            return match
         }
-        marked = (bookmarks, places)
-        return places
+        let host = key.prefix { $0 != "/" }
+        if let dot = host.firstIndex(of: "."), host[host.index(after: dot)...].hasPrefix(needle) {
+            return .afterDot
+        }
+        return needle.count >= 2 && host.contains(needle) ? .inside : .absent
+    }
+
+    private static func asciiHost(_ bytes: UnsafeBufferPointer<UInt8>, needle: [UInt8]) -> HostMatch? {
+        var end = 0
+        var dot: Int?
+        while end < bytes.count && bytes[end] != 0x2F {
+            let byte = bytes[end]
+            guard byte < 128 else { return nil }
+            if byte == 0x2E && dot == nil { dot = end }
+            end += 1
+        }
+        if let dot, bytes[(dot + 1)..<end].starts(with: needle) { return .afterDot }
+        // A single letter may start a name, but never matches inside it.
+        guard needle.count >= 2, needle.count <= end, let start = bytes.baseAddress else { return .absent }
+        return needle.withUnsafeBytes { query -> HostMatch in
+            guard let base = query.baseAddress else { return .absent }
+            return memmem(start, end, base, query.count) == nil ? .absent : .inside
+        }
     }
 
     /// A place's address and title, folded for `Words`. The address is read
