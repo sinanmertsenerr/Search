@@ -56,17 +56,18 @@ struct TabBar: View {
                         } else {
                             ScrollViewReader { reader in
                                 ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(spacing: Metrics.tabGap) {
+                                    let each = width(in: geo.size.width)
+                                    LazyHStack(spacing: Metrics.tabGap) {
                                         ForEach(Array(browser.tabs.enumerated()), id: \.element.id) { index, tab in
                                             // A pinned square moves among pinned squares, a title
                                             // among titles: each has its own stride.
-                                            let step = (tab.pin != nil ? size.pinWidth : width(in: geo.size.width)) + Metrics.tabGap
+                                            let step = (tab.pin != nil ? size.pinWidth : each) + Metrics.tabGap
                                             TabPill(
                                                 browser: browser,
                                                 prefs: browser.prefs,
                                                 tab: tab,
                                                 live: tab.id == browser.activeID,
-                                                width: width(in: geo.size.width),
+                                                width: each,
                                                 room: geo.size.width - Metrics.lights - 12,
                                                 pill: pill,
                                                 close: { browser.close(tab, asking: true) }

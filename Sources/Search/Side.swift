@@ -69,10 +69,13 @@ struct SideBar: View {
     private var step: CGFloat { row + SideBar.gap }
 
     var body: some View {
+        // Use the same list for hit testing, scroll bounds and drawing.
+        let drawn = lines
+        let height = keptBlock + SideBar.divider + CGFloat(drawn.count) * step + (prefs.newTabInFoot ? 0 : row)
         ZStack(alignment: .top) {
             // Not under the card for a new space: it isn't made of views that
             // would take the click first.
-            DragStrip(reserved: 0, below: browser.makingSpace ? .greatestFiniteMagnitude : rowsEnd)
+            DragStrip(reserved: 0, below: browser.makingSpace ? .greatestFiniteMagnitude : rowsEnd(height))
 
             // The band the lights sit in is this mode's title bar: the window
             // is dragged by it and a double-click fills the screen with it,
@@ -125,7 +128,7 @@ struct SideBar: View {
                 // The spaces side by side, as pages: two fingers sideways move
                 // the one on screen and the next one together, the next one
                 // coming in as this one goes, with nothing between them.
-                pages
+                pages(drawn, height: height)
 
                 Spacer(minLength: 0)
             }
@@ -220,21 +223,21 @@ struct SideBar: View {
         browser.makingSpace ? browser.spaces.count : (browser.spaces.firstIndex { $0.id == browser.spaceID } ?? 0)
     }
 
-    private var pages: some View {
+    private func pages(_ drawn: [Piece], height: CGFloat) -> some View {
         let width = prefs.sideWidth
         let swipe = browser.spaceSwipe
         let at = spaceAt
         return ZStack(alignment: .topLeading) {
-            page(at, pill: pill)
+            page(at, drawn: drawn, height: height, pill: pill)
                 .offset(x: swipe)
             // Only while the fingers are bringing one in: the one they are
             // bringing, a page's width away.
             if swipe > 0, at > 0 {
-                page(at - 1, pill: before)
+                page(at - 1, drawn: drawn, height: height, pill: before)
                     .offset(x: swipe - width)
             }
             if swipe < 0, at < browser.spaces.count {
-                page(at + 1, pill: after)
+                page(at + 1, drawn: drawn, height: height, pill: after)
                     .offset(x: swipe + width)
             }
         }
@@ -246,7 +249,7 @@ struct SideBar: View {
     /// One space's page: the rows on screen, another space's rows as they
     /// were left, or past the last the card for a new one.
     @ViewBuilder
-    private func page(_ index: Int, pill: Namespace.ID) -> some View {
+    private func page(_ index: Int, drawn: [Piece], height: CGFloat, pill: Namespace.ID) -> some View {
         Group {
             if index == browser.spaces.count {
                 VStack(spacing: 0) {
@@ -287,8 +290,8 @@ struct SideBar: View {
                     // ended any drag that made them grow. Inside the page: the
                     // swipe between spaces moves the page, scroll and all.
                     ScrollViewReader { proxy in
-                        ThinScroll { rows }
-                            .frame(maxHeight: rowsHeight)
+                        ThinScroll { rows(drawn) }
+                            .frame(maxHeight: height)
                             // The tab you go to is the tab you see — ⌘1–⌘9,
                             // ⇧⌘], a link opening beside the one on screen.
                             .onChange(of: browser.activeID) { _, id in
@@ -312,6 +315,7 @@ struct SideBar: View {
     /// two read as one column while they pass — and nothing to press until
     /// it is the one on screen.
     private func preview(_ row: Parked, pill: Namespace.ID) -> some View {
+        let drawn = SideBar.lines(of: row.tabs, active: row.active, groups: row.groups, closed: [], freeFirst: browser.freeFirst)
         let pins = row.tabs.filter { $0.place == .essential }
         let open = row.tabs.contains { $0.place == .kept && !$0.asleep }
         let clears = row.tabs.contains { $0.place == .loose && $0.group == nil }
@@ -330,7 +334,7 @@ struct SideBar: View {
                 }
                 .padding(.bottom, 10)
             }
-            ForEach(SideBar.pieces(of: row.tabs, active: row.active, folded: prefs.pinnedFolded, groups: row.groups, freeFirst: browser.freeFirst)) { piece in
+            ForEach(SideBar.pieces(of: row.tabs, active: row.active, folded: prefs.pinnedFolded, lines: drawn)) { piece in
                 switch piece {
                 case .heading:
                     PinnedHeading(prefs: prefs, open: open)
@@ -354,7 +358,7 @@ struct SideBar: View {
     /// Where the rows stop and the window's own drag area starts. Added up
     /// from what was drawn rather than measured: a measurement would arrive a
     /// frame late, and for one frame the whole column would drag the window.
-    private var rowsEnd: CGFloat {
+    private func rowsEnd(_ rowsHeight: CGFloat) -> CGFloat {
         let pins = browser.pinnedCount
         let cols = SideBar.pinColumns(pins)
         let pinRows = pins == 0 ? 0 : (pins + cols - 1) / cols
@@ -362,13 +366,6 @@ struct SideBar: View {
             : CGFloat(pinRows) * pinHeight + CGFloat(pinRows - 1) * SideBar.pinGap + 10
         let address = prefs.sideAddress ? SideAddress.height + SideBar.addressGap : 0
         return Metrics.strip + address + pinBlock + rowsHeight + 8
-    }
-
-    /// What the rows take, top to bottom: the pinned lines, the line with
-    /// Clear, what is under it and the row that makes another. The same sum
-    /// the drags work from, so the three can't disagree.
-    private var rowsHeight: CGFloat {
-        keptBlock + SideBar.divider + CGFloat(lines.count) * step + (prefs.newTabInFoot ? 0 : row)
     }
 
     /// What is drawn under the line with Clear, all of it a line's height.
@@ -567,8 +564,8 @@ struct SideBar: View {
     }
 
     /// Everything under the line but the tab in the hand.
-    private func others(than held: Tab.ID) -> [Piece] {
-        lines.filter {
+    private func others(than held: Tab.ID, in drawn: [Piece]) -> [Piece] {
+        drawn.filter {
             if case .tab(let other) = $0 { return other.id != held }
             return true
         }
@@ -590,7 +587,7 @@ struct SideBar: View {
         }
         let free = looseTabs.filter { $0.group == nil && $0.id != tab.id }
         let at = max(0, nearest(from: head + CGFloat(kept) * step + SideBar.divider))
-        let under = others(than: tab.id)
+        let under = others(than: tab.id, in: lines)
         if browser.freeFirst {
             let wasFree = tab.place == .loose && tab.group == nil
             if at < free.count || (wasFree && at == free.count) {
@@ -680,22 +677,23 @@ struct SideBar: View {
     /// its place while a line is held: they close up behind it and open a gap
     /// where it is aimed, as if it were already there. A folded group opens
     /// none: what goes in goes out of sight.
-    private func makingWay() -> (lines: [AnyHashable: CGFloat], divider: CGFloat) {
+    private func makingWay(_ drawn: [Piece]) -> (lines: [AnyHashable: CGFloat], divider: CGFloat) {
         guard let held = dragging, let aimed else { return ([:], 0) }
         let head = browser.keptCount > 0 ? SideBar.heading : 0
-        let kept = shownKept.filter { $0.id != held }
+        let shown = shownKept
+        let oldBlock = head + CGFloat(shown.count) * step
+        let kept = shown.enumerated().filter { $0.element.id != held }
         var keptGap: Int?
         if case .kept(let slot) = aimed { keptGap = slot }
         let dividerTop = head + CGFloat(kept.count + (keptGap == nil ? 0 : 1)) * step
 
         var way: [AnyHashable: CGFloat] = [:]
-        for (index, tab) in kept.enumerated() {
+        for (index, original) in kept.enumerated() {
             let room = keptGap.map { index >= $0 ? 1 : 0 } ?? 0
-            way[tab.id] = head + CGFloat(index + room) * step - top(of: tab)
+            way[original.element.id] = CGFloat(index + room - original.offset) * step
         }
 
-        let drawn = lines
-        let under = others(than: held)
+        let under = others(than: held, in: drawn)
         var gap: Int?
         switch aimed {
         case .kept, .group(_, nil):
@@ -718,10 +716,10 @@ struct SideBar: View {
         let top = dividerTop + SideBar.divider
         for (index, piece) in under.enumerated() {
             let room = gap.map { index >= $0 ? 1 : 0 } ?? 0
-            let drawnAt = keptBlock + SideBar.divider + CGFloat(now[piece.id] ?? index) * step
+            let drawnAt = oldBlock + SideBar.divider + CGFloat(now[piece.id] ?? index) * step
             way[piece.id] = top + CGFloat(index + room) * step - drawnAt
         }
-        return (way, dividerTop - keptBlock)
+        return (way, dividerTop - oldBlock)
     }
 
     /// One piece of the rows: the heading over the pinned lines, a tab's
@@ -750,9 +748,7 @@ struct SideBar: View {
     /// old one, and the line stayed held where it was left, over another.
     /// Folded, the pinned line on screen still shows (see `shownKept`).
     private static func pieces(
-        of tabs: [Tab], active: Tab.ID?, folded: Bool,
-        groups: [TabGroup] = [], closed: [ClosedGroup] = [],
-        freeFirst: Bool = false
+        of tabs: [Tab], active: Tab.ID?, folded: Bool, lines: [Piece]
     ) -> [Piece] {
         let kept = tabs.filter { $0.place == .kept }
         var pieces: [Piece] = []
@@ -761,7 +757,7 @@ struct SideBar: View {
             pieces += kept.filter { !folded || $0.id == active }.map(Piece.tab)
         }
         pieces.append(.divider)
-        pieces += lines(of: tabs, active: active, groups: groups, closed: closed, freeFirst: freeFirst)
+        pieces += lines
         return pieces
     }
 
@@ -775,17 +771,20 @@ struct SideBar: View {
         freeFirst: Bool = false
     ) -> [Piece] {
         let loose = tabs.filter { $0.place == .loose }
-        var waiting = closed.sorted { $0.at < $1.at }
+        if groups.isEmpty && closed.isEmpty {
+            return loose.compactMap { $0.group == nil ? Piece.tab($0) : nil }
+        }
+        let byGroup = Dictionary(grouping: loose, by: \.group)
+        var waiting = closed.sorted { $0.at < $1.at }[...]
         var groupLines: [Piece] = []
         for (index, group) in groups.enumerated() {
             while let next = waiting.first, next.at <= index { groupLines.append(.closed(waiting.removeFirst())) }
-            let members = loose.filter { $0.group == group.id }
-            guard !members.isEmpty else { continue }
+            guard let members = byGroup[group.id] else { continue }
             groupLines.append(.group(group, members))
             groupLines += members.filter { !group.folded || $0.id == active }.map(Piece.tab)
         }
         groupLines += waiting.map(Piece.closed)
-        let freeLines = loose.filter { $0.group == nil }.map(Piece.tab)
+        let freeLines = (byGroup[nil] ?? []).map(Piece.tab)
         return freeFirst ? freeLines + groupLines : groupLines + freeLines
     }
 
@@ -890,17 +889,15 @@ struct SideBar: View {
     /// The pinned lines under their heading, the line with Clear, the other
     /// tabs and the row that makes another, which scroll as one — unless
     /// the way to another is down in the foot.
-    private var rows: some View {
+    private func rows(_ drawn: [Piece]) -> some View {
         let open = keptTabs.contains { !$0.asleep }
         let clears = looseTabs.contains { $0.group == nil }
-        let way = makingWay()
+        let way = makingWay(drawn)
         var aimedGroup: TabGroup.ID?
         if case .group(let id, _) = aimed { aimedGroup = id }
-        return VStack(alignment: .leading, spacing: 0) {
+        return LazyVStack(alignment: .leading, spacing: 0) {
             ForEach(SideBar.pieces(
-                of: browser.tabs, active: browser.activeID, folded: prefs.pinnedFolded,
-                groups: browser.groups, closed: browser.closedGroups,
-                freeFirst: browser.freeFirst
+                of: browser.tabs, active: browser.activeID, folded: prefs.pinnedFolded, lines: drawn
             )) { piece in
                 switch piece {
                 case .heading:
@@ -1263,11 +1260,6 @@ private struct SideRow: View {
         .overlay { MiddleClick { if !(tab.kept && tab.asleep) { close() } } }
         .onHover { hovering = $0 }
         .contextMenu { TabMenu(browser: browser, tab: tab, close: close) }
-        // The browser doesn't hear a tab go somewhere, and where its tabs are
-        // is what says whether Group has anything to do.
-        .onChange(of: tab.address) { _, _ in
-            if prefs.tabGroups, tab.group == nil { browser.objectWillChange.send() }
-        }
         .animation(Motion.quick, value: hovering)
         .animation(Motion.glide, value: editing)
         .onChange(of: browser.refusals) { _, _ in

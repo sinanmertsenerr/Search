@@ -233,7 +233,14 @@ final class Tab: ObservableObject, Identifiable {
     private var veils = ""
 
     @Published private(set) var title = ""
-    @Published private(set) var address: URL?
+    @Published private(set) var address: URL? {
+        didSet {
+            if oldValue?.host() != address?.host() || oldValue?.scheme != address?.scheme {
+                onSiteChange?(self)
+            }
+        }
+    }
+    var onSiteChange: ((Tab) -> Void)?
     @Published private(set) var progress: Double = 0
     @Published private(set) var loading = false
     @Published private(set) var canGoBack = false
@@ -542,8 +549,24 @@ final class Tab: ObservableObject, Identifiable {
     /// — the back list, the page, where it was scrolled to — handed to the
     /// view built to wake it, so it opens exactly where this one was left.
     private var memory: Any?
-    /// The last picture of that page, compressed, for the moment it wakes.
-    private var picture: Data?
+    // The JPEG is expendable, unlike the history and scroll position.
+    // Share one cache across spaces, so sleeping more tabs doesn't keep
+    // another image indefinitely for every page.
+    private static let pictures: NSCache<NSUUID, NSData> = {
+        let cache = NSCache<NSUUID, NSData>()
+        cache.totalCostLimit = 16 * 1_048_576
+        return cache
+    }()
+    private var picture: Data? {
+        get { Tab.pictures.object(forKey: id as NSUUID) as Data? }
+        set {
+            if let data = newValue {
+                Tab.pictures.setObject(data as NSData, forKey: id as NSUUID, cost: data.count)
+            } else {
+                Tab.pictures.removeObject(forKey: id as NSUUID)
+            }
+        }
+    }
     /// That picture, over the stage while the page is rebuilt underneath it:
     /// coming back to a tab that slept starts from what you left, not white.
     @Published private(set) var cover: NSImage?
@@ -560,17 +583,36 @@ final class Tab: ObservableObject, Identifiable {
     /// The few tabs holding such a picture, most recent last: each is a
     /// screenful of pixels, kept for the tabs you go back to soonest.
     private static var pictured: [WeakTab] = []
+    // A quick run through the tabs needs only the first cover. Don't queue
+    // full-page captures behind one another while WebKit is still drawing.
+    private static var capturingCover = false
+    private static var lastCapture = -Double.infinity
     private struct WeakTab { weak var tab: Tab? }
+
+    /// Drop only replaceable previews, leaving the visible cover and
+    /// every sleeping page's interaction state alone.
+    static func releasePreviews() {
+        pictures.removeAllObjects()
+        for item in pictured { item.tab?.lastSeen = nil }
+        pictured.removeAll()
+    }
 
     /// Leaving the screen: the picture, taken from what is there now.
     func left() {
         guard let built, built.onStage, !isBlank, pending == nil, cover == nil else { return }
-        leftAt = Date()
+        let now = CACurrentMediaTime()
+        guard !Tab.capturingCover, now - Tab.lastCapture >= 0.25 else { return }
+        Tab.capturingCover = true
+        Tab.lastCapture = now
+        let departure = Date()
+        leftAt = departure
         let shot = WKSnapshotConfiguration()
         shot.afterScreenUpdates = false
         built.takeSnapshot(with: shot) { [weak self] image, _ in
             MainActor.assumeIsolated {
-                guard let self, let image, self.leftAt != nil else { return }
+                // A return, discard or later departure invalidates this image.
+                Tab.capturingCover = false
+                guard let self, let image, self.leftAt == departure else { return }
                 self.lastSeen = image
                 Tab.pictured.removeAll { $0.tab == nil || $0.tab === self }
                 Tab.pictured.append(WeakTab(tab: self))
@@ -1195,7 +1237,10 @@ final class Tab: ObservableObject, Identifiable {
     /// on — can still be pictured. Nil when there is nothing to draw.
     func snapshot(_ done: @escaping (Data?) -> Void) {
         guard let built else { return done(nil) }
-        built.takeSnapshot(with: nil) { image, _ in
+        // Downsample in WebKit before allocating the bitmap we compress.
+        let shot = WKSnapshotConfiguration()
+        if built.bounds.width > 1024 { shot.snapshotWidth = 1024 }
+        built.takeSnapshot(with: shot) { image, _ in
             guard let image, let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
                 return done(nil)
             }
@@ -1291,14 +1336,15 @@ final class Tab: ObservableObject, Identifiable {
     /// take — no error, no navigation, just a view that goes on sitting on
     /// about:blank with nothing left to say so. Still there, or still
     /// answering for a process that's already gone, is asked once more.
-    private func loadAndVerify(_ url: URL, state: Any? = nil) {
+    private func loadAndVerify(_ url: URL, state: Any? = nil, background: Bool = false) {
         loadGeneration &+= 1
         let token = loadGeneration
         let view = web
-        continueLoadAndVerify(url, state: state, view: view, token: token, tries: 0)
+        // A deliberate background load has no stage to wait for.
+        continueLoadAndVerify(url, state: state, view: view, token: token, checksLeft: background ? 0 : 50)
     }
 
-    private func continueLoadAndVerify(_ url: URL, state: Any?, view: PageView, token: UInt64, tries: Int) {
+    private func continueLoadAndVerify(_ url: URL, state: Any?, view: PageView, token: UInt64, checksLeft: Int) {
         guard loadGeneration == token, built === view else { return }
         // Wait for the stage to take the view back before loading into it. A
         // page loaded while its view is off any window boots as a hidden tab,
@@ -1310,10 +1356,10 @@ final class Tab: ObservableObject, Identifiable {
         // SwiftUI actually putting the view on screen. Bounded at about a
         // second, so a wake with no stage waiting for it still loads rather
         // than hanging on one that will never come.
-        if view.window == nil, tries < 50 {
+        if checksLeft > 0, view.window == nil {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { [weak self, weak view] in
                 guard let self, let view else { return }
-                self.continueLoadAndVerify(url, state: state, view: view, token: token, tries: tries + 1)
+                self.continueLoadAndVerify(url, state: state, view: view, token: token, checksLeft: checksLeft - 1)
             }
             return
         }
@@ -1386,7 +1432,7 @@ final class Tab: ObservableObject, Identifiable {
     /// quiet a different way, and firing it too here raced this very load
     /// with a second one of its own for the same address.
     @discardableResult
-    func wake() -> Bool {
+    func wake(background: Bool = false) -> Bool {
         guard let url = pending else { return false }
         pending = nil
         failure = nil
@@ -1403,7 +1449,7 @@ final class Tab: ObservableObject, Identifiable {
             uncover(after: 4)
         }
         picture = nil
-        loadAndVerify(url, state: state)
+        loadAndVerify(url, state: state, background: background)
         return true
     }
 
@@ -1547,6 +1593,7 @@ final class Tab: ObservableObject, Identifiable {
     /// Called when the tab is thrown away. Without it the view keeps running
     /// whatever the page left behind — timers, video, sockets.
     func close() {
+        picture = nil
         onScroll = nil
         onZoom = nil
         onLink = nil
@@ -1557,6 +1604,7 @@ final class Tab: ObservableObject, Identifiable {
         onField = nil
         onCredentials = nil
         onImmersed = nil
+        onSiteChange = nil
         discard()
     }
 

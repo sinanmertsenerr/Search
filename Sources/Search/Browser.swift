@@ -754,7 +754,8 @@ final class Browser: NSObject, ObservableObject {
         return Place.allCases.flatMap { place -> [Tab] in
             let here = row.filter { $0.place == place }
             guard place == .loose, !known.isEmpty else { return here }
-            let grouped = groups.flatMap { group in here.filter { $0.group == group.id } }
+            let members = Dictionary(grouping: here, by: \.group)
+            let grouped = groups.flatMap { members[$0.id] ?? [] }
             let free = here.filter { tab in tab.group.map { !known.contains($0) } ?? true }
             return freeFirst ? free + grouped : grouped + free
         }
@@ -806,6 +807,7 @@ final class Browser: NSObject, ObservableObject {
     /// Tabs waiting their turn to load. One put down with ⌘W before its turn
     /// comes is taken off, and left down.
     private var pinnedWaking: Set<Tab.ID> = []
+    private var startupLoads: Task<Void, Never>?
 
     /// The squares and the pinned lines of the row on screen — or only the
     /// squares, every tab, or none, as Settings › Tabs › Load with Search
@@ -814,18 +816,40 @@ final class Browser: NSObject, ObservableObject {
     /// is there. After the tab on screen and one at a time, so the window is
     /// up and its page on the way before any of them takes a turn.
     func wakePinned() {
+        startupLoads?.cancel()
         let load = prefs.startLoad
-        guard load != .none, pinnedWoken.insert(spaceID).inserted else { return }
-        let waiting = tabs.filter { load.loads($0.place) && $0.asleep && $0.id != activeID }
-        pinnedWaking.formUnion(waiting.map(\.id))
-        for (turn, tab) in waiting.enumerated() {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1 + 0.25 * Double(turn)) { [weak self, weak tab] in
-                guard let self, let tab, pinnedWaking.remove(tab.id) != nil else { return }
-                // Still one to load, and still in the row on screen: a space
-                // switched away from keeps its tabs as they were left.
-                guard load.loads(tab.place), tabs.contains(where: { $0.id == tab.id }) else { return }
-                _ = tab.wake()
+        guard load != .none else { return }
+        let space = spaceID
+        if pinnedWoken.insert(space).inserted {
+            for tab in tabs where load.loads(tab.place) && tab.asleep && tab.id != activeID {
+                pinnedWaking.insert(tab.id)
             }
+        }
+        // When returning to a space, resume only its unfinished work. Hold
+        // IDs, not pages: closing a tab must release it before its turn.
+        let waiting = tabs.compactMap { pinnedWaking.contains($0.id) ? $0.id : nil }
+        guard !waiting.isEmpty else { return }
+        startupLoads = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(1))
+                weak var previous = self?.active
+                for id in waiting {
+                    guard self?.pinnedWaking.contains(id) == true else { continue }
+                    // Yield to a slow load, but never let a stalled page
+                    // hold the rest of startup indefinitely.
+                    for _ in 0..<8 {
+                        guard previous?.built?.isLoading == true else { break }
+                        try await Task.sleep(for: .milliseconds(250))
+                    }
+                    guard let self, spaceID == space, !Task.isCancelled else { return }
+                    guard pinnedWaking.remove(id) != nil,
+                          let tab = tabs.first(where: { $0.id == id }),
+                          tab.id != activeID, prefs.startLoad.loads(tab.place),
+                          tab.wake(background: true) else { continue }
+                    previous = tab
+                    try await Task.sleep(for: .milliseconds(250))
+                }
+            } catch { /* Switched spaces. */ }
         }
     }
 
@@ -854,12 +878,24 @@ final class Browser: NSObject, ObservableObject {
         guard !going.isEmpty else { return }
         cancelTabEdit()
         if let floating, going.contains(where: { $0.id == floating }) { land() }
-        let wasActive = going.contains { $0.id == activeID }
+        let gone = Set(going.map(\.id))
+        let wasActive = activeID.map(gone.contains) ?? false
+        // Only the last twelve can survive in Recently Closed. Keep their
+        // original positions and publish the new menu once for the batch.
+        var recent: [Ghost] = []
+        let closed = Date()
+        for (index, tab) in tabs.enumerated().reversed() where gone.contains(tab.id) {
+            guard !tab.shy, let url = tab.address else { continue }
+            recent.append(Ghost(url: url, title: tab.title, index: index, memory: tab.remembered, closed: closed))
+            if recent.count == 12 { break }
+        }
+        recall(Array(recent.reversed()))
+        pinnedWaking.subtract(gone)
+        parting.subtract(gone)
         for tab in going {
-            if let index = tabs.firstIndex(where: { $0.id == tab.id }) { remember(tab, at: index) }
+            Bench.shared.forget(tab)
             tab.close()
         }
-        let gone = Set(going.map(\.id))
         tabs.removeAll { gone.contains($0.id) }
         if wasActive {
             activeID = nil
@@ -902,44 +938,44 @@ final class Browser: NSObject, ObservableObject {
         return TabGroup.site(of: tab.pending ?? tab.address)
     }
 
-    /// How many of each site's tabs are out among the ungrouped.
-    private func looseSites() -> [String: Int] {
-        var count: [String: Int] = [:]
-        for tab in tabs { if let site = groupingSite(of: tab) { count[site, default: 0] += 1 } }
-        return count
-    }
-
     /// Whether Group has anything to do: a site with two tabs out, or with
     /// one and a group of its own to go to. A site's one tab stays where it
     /// is, as a group of one would only lengthen the column by a line.
     var canGroup: Bool {
-        let sites = looseSites()
-        return sites.contains { site, count in count >= 2 || groups.contains { $0.site == site } }
+        var seen = Set(groups.map(\.site))
+        for tab in tabs {
+            if let site = groupingSite(of: tab), !seen.insert(site).inserted { return true }
+        }
+        return false
     }
 
     /// Group, beside Clear: every ordinary tab into the group of its site,
     /// which is made if there are two to put in it.
     func groupBySite() {
-        let sites = looseSites()
-        var made: [TabGroup.ID: [Tab]] = [:]
+        // Preserve first appearance and resolve each page's site only once.
+        var sites: [String] = []
+        var members: [String: [Tab]] = [:]
         for tab in tabs {
             guard let site = groupingSite(of: tab) else { continue }
-            var group = groups.first { $0.site == site }
-            if group == nil, sites[site, default: 0] >= 2 {
-                let fresh = TabGroup(site: site, name: site)
-                groups.append(fresh)
-                group = fresh
-                made[fresh.id] = []
+            if members[site] == nil { sites.append(site) }
+            members[site, default: []].append(tab)
+        }
+        let existing = Dictionary(groups.map { ($0.site, $0.id) }, uniquingKeysWith: { first, _ in first })
+        var additions: [TabGroup] = []
+        for site in sites {
+            guard let pages = members[site] else { continue }
+            let id: TabGroup.ID
+            if let found = existing[site] {
+                id = found
+            } else {
+                guard pages.count >= 2 else { continue }
+                let fresh = TabGroup(site: site, name: TabGroup.name(of: site, from: pages.map(\.title)))
+                additions.append(fresh)
+                id = fresh.id
             }
-            guard let group else { continue }
-            tab.group = group.id
-            made[group.id]?.append(tab)
+            for tab in pages { tab.group = id }
         }
-        // Named once all its tabs are in, for the most titles to read from.
-        for (id, members) in made {
-            guard let at = groups.firstIndex(where: { $0.id == id }) else { continue }
-            groups[at].name = TabGroup.name(of: groups[at].site, from: members.map(\.title))
-        }
+        if !additions.isEmpty { groups += additions }
         tabs = Browser.ordered(tabs, groups: groups, freeFirst: freeFirst)
         writeSession(now: true)
     }
@@ -1443,32 +1479,22 @@ final class Browser: NSObject, ObservableObject {
             blank()
             return
         }
-        for entry in saved.tabs {
-            guard let url = URL(string: entry.url) else { continue }
-            let tab = Tab()
-            prepare(tab)
-            tab.restore(url: url, title: entry.title, name: entry.name)
-            tab.pin = entry.pin
-            tab.kept = entry.pin == nil && entry.kept == true
-            tab.group = entry.pin == nil && entry.kept != true ? entry.group : nil
-            tabs.append(tab)
-        }
-        guard !tabs.isEmpty else {
+        let row = restoredTabs(saved.tabs)
+        guard !row.isEmpty else {
             adopt(Tab())
             return
         }
-        groups = settle(saved.groups, on: tabs)
+        groups = settle(saved.groups, on: row)
+        tabs = Browser.ordered(row, groups: groups, freeFirst: freeFirst)
         guard prefs.restoresTabs else {
             // A fresh start: a new tab on screen, after the pinned ones,
             // which load as Settings › Tabs › Load with Search says.
-            tabs = Browser.ordered(tabs, groups: groups, freeFirst: freeFirst)
             blank()
             wakePinned()
             return
         }
         // Where you were is kept by tab, not by index, through the reorder.
-        let looked = tabs[min(max(0, saved.active), tabs.count - 1)].id
-        tabs = Browser.ordered(tabs, groups: groups, freeFirst: freeFirst)
+        let looked = row[min(max(0, saved.active), row.count - 1)].id
         let here = tabs.firstIndex { $0.id == looked } ?? 0
         activeID = tabs[here].id
         // The one you were looking at loads now; the pinned ones follow,
@@ -1774,6 +1800,12 @@ final class Browser: NSObject, ObservableObject {
         typed = ""
     }
 
+    private func restPin(_ tab: Tab) {
+        pinnedWaking.remove(tab.id)
+        Agent.clearWarm(tab.id)
+        tab.rest()
+    }
+
     /// ⌘W, or the cross on the tab. Closing the last one leaves a blank tab
     /// behind; closing that blank tab closes the window.
     ///
@@ -1795,9 +1827,7 @@ final class Browser: NSObject, ObservableObject {
         // whatever you were looking at before. Only Unpin takes it out of
         // the row.
         if tab.place != .loose, !tab.isBlank {
-            pinnedWaking.remove(tab.id)
-            Agent.clearWarm(tab.id)
-            tab.rest()
+            restPin(tab)
             // Put down from its cross or the middle button while another
             // tab is on screen, it leaves that one where it is.
             if activeID == tab.id {
@@ -1817,6 +1847,7 @@ final class Browser: NSObject, ObservableObject {
             return
         }
 
+        pinnedWaking.remove(tab.id)
         if tabs.count == 1 {
             if tab.isBlank {
                 NSApp.keyWindow?.performClose(nil)
@@ -1851,11 +1882,17 @@ final class Browser: NSObject, ObservableObject {
     /// they are not open pages so much as places kept.
     func closeOthers(but keep: Tab) {
         select(keep)
-        // The list is read once: closing walks the row and can add to it.
-        for tab in tabs.filter({ $0.id != keep.id }) {
-            close(tab, asking: true)
+        let approved = tabs.filter { $0.id != keep.id && mayGo($0) }
+        var going: [Tab] = []
+        for tab in approved {
+            if tab.place != .loose, !tab.isBlank {
+                if floating == tab.id { land() }
+                restPin(tab)
+            } else {
+                going.append(tab)
+            }
         }
-        select(keep)
+        sweep(going)
     }
 
     /// Tabs closed by hand whose pages are being asked whether they may go,
@@ -1902,7 +1939,7 @@ final class Browser: NSObject, ObservableObject {
         // Closed where it stood, the next in the row would have come on
         // screen, woken, and been closed in its turn, all the way down.
         if going.contains(where: { $0.id == activeID }) { select(tab) }
-        for tab in going { close(tab, asking: true) }
+        sweep(going.filter { mayGo($0) })
     }
 
     /// The tabs `closeAfter` closes — for the menus, which offer it only
@@ -2341,22 +2378,27 @@ final class Browser: NSObject, ObservableObject {
         }
     }
 
+    /// Build the row before publishing it. An address restored here is not
+    /// a navigation: attach the site's change listener only once it's set.
+    private func restoredTabs(_ entries: [Session.Entry], space: UUID? = nil) -> [Tab] {
+        entries.compactMap { entry in
+            guard let url = URL(string: entry.url) else { return nil }
+            let tab = Tab(configuration: Web.configuration(space: space))
+            tab.restore(url: url, title: entry.title, name: entry.name)
+            tab.pin = entry.pin
+            tab.kept = entry.pin == nil && entry.kept == true
+            tab.group = entry.pin == nil && entry.kept != true ? entry.group : nil
+            prepare(tab)
+            return tab
+        }
+    }
+
     /// A space's row as its session left it, made without touching the one
     /// on screen: tabs with an address and no page yet, which cost next to
     /// nothing until one is looked at (see Spaces.swift).
     func loadRow(_ space: UUID) -> Parked {
         let (saved, left) = lastRow(of: space)
-        var row: [Tab] = []
-        for entry in saved.tabs {
-            guard let url = URL(string: entry.url) else { continue }
-            let tab = Tab(configuration: Web.configuration(space: space))
-            prepare(tab)
-            tab.restore(url: url, title: entry.title, name: entry.name)
-            tab.pin = entry.pin
-            tab.kept = entry.pin == nil && entry.kept == true
-            tab.group = entry.pin == nil && entry.kept != true ? entry.group : nil
-            row.append(tab)
-        }
+        let row = restoredTabs(saved.tabs, space: space)
         let groups = settle(saved.groups, on: row)
         guard prefs.restoresTabs || row.isEmpty else {
             // A fresh start here too: a new tab after what was pinned.
@@ -2503,6 +2545,12 @@ final class Browser: NSObject, ObservableObject {
 
     func prepare(_ tab: Tab) {
         tab.delegate = self
+        // Group availability must track pages outside the lazy sidebar too.
+        tab.onSiteChange = { [weak self] tab in
+            guard let self, prefs.sidebar, prefs.tabGroups, tab.place == .loose, tab.group == nil,
+                  !tab.shy, !tab.bench else { return }
+            objectWillChange.send()
+        }
         tab.onWholeWindow = { [weak self] tab, on in self?.wholeWindow(tab, on) }
         // The window hears the browser, not each tab: a page giving the screen
         // back — f on YouTube, esc — said nothing it heard, and the column and
