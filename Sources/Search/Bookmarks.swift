@@ -32,7 +32,11 @@ struct Bookmark: Codable, Identifiable, Hashable {
 @MainActor
 final class Bookmarks: ObservableObject {
     @Published private(set) var roots: [Bookmark] = [] {
-        didSet { cachedPlaces = nil }
+        didSet {
+            cachedPlaces = nil
+            cachedFolders = nil
+            cachedCount = nil
+        }
     }
 
     private let file: URL?
@@ -45,7 +49,13 @@ final class Bookmarks: ObservableObject {
     var isEmpty: Bool { roots.isEmpty }
 
     /// How many sites, folders included.
-    var count: Int { Bookmarks.count(roots) }
+    private var cachedCount: Int?
+    var count: Int {
+        if let cachedCount { return cachedCount }
+        let total = Self.count(roots)
+        cachedCount = total
+        return total
+    }
 
     static func count(_ nodes: [Bookmark]) -> Int {
         nodes.reduce(0) { $0 + ($1.isFolder ? count($1.children ?? []) : 1) }
@@ -90,11 +100,31 @@ final class Bookmarks: ObservableObject {
 
     /// Every folder in the tree, each with how deep it sits — for "move to
     /// folder" lists, where a folder three deep should look like it.
-    static func folders(_ nodes: [Bookmark], depth: Int = 0) -> [(node: Bookmark, depth: Int)] {
-        nodes.flatMap { node -> [(Bookmark, Int)] in
-            guard node.isFolder else { return [] }
-            return [(node, depth)] + folders(node.children ?? [], depth: depth + 1)
+    typealias Folder = (node: Bookmark, depth: Int)
+    private var cachedFolders: [Folder]?
+
+    var folders: [Folder] {
+        if let cachedFolders { return cachedFolders }
+        var result: [Folder] = []
+        func collect(_ nodes: [Bookmark], depth: Int) {
+            for node in nodes where node.isFolder {
+                result.append((node, depth))
+                if let children = node.children { collect(children, depth: depth + 1) }
+            }
         }
+        collect(roots, depth: 0)
+        cachedFolders = result
+        return result
+    }
+
+    func destinations(for node: Bookmark) -> [Folder] {
+        let all = folders
+        // Sites can go anywhere. A folder and its descendants occupy
+        // one continuous stretch of the depth-first list.
+        guard node.isFolder, let start = all.firstIndex(where: { $0.node.id == node.id })
+        else { return all }
+        let end = all[(start + 1)...].firstIndex { $0.depth <= all[start].depth } ?? all.endIndex
+        return Array(all[..<start] + all[end...])
     }
 
     // MARK: - changing
@@ -275,49 +305,63 @@ struct BookmarkOutline: View {
     @State private var dragging: Bookmark.ID?
     @State private var overRoot = false
 
+    private struct Entry: Identifiable {
+        let node: Bookmark
+        let depth: Int
+        var id: Bookmark.ID { node.id }
+    }
+
+    // One child per visible entry lets the lazy stack skip offscreen
+    // rows, including their icons, menus and drag handlers.
+    private var entries: [Entry] {
+        var result: [Entry] = []
+        func append(_ nodes: [Bookmark], depth: Int) {
+            for node in nodes {
+                result.append(Entry(node: node, depth: depth))
+                if expanded.contains(node.id), let children = node.children {
+                    append(children, depth: depth + 1)
+                }
+            }
+        }
+        append(bookmarks.roots, depth: 0)
+        return result
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 1) {
-            rows(bookmarks.roots, depth: 0)
+        LazyVStack(alignment: .leading, spacing: 1) {
+            ForEach(entries) { entry in
+                let node = entry.node
+                let depth = entry.depth
+                VStack(alignment: .leading, spacing: 1) {
+                    Row(
+                        node: node,
+                        depth: depth,
+                        open: node.isFolder ? nil : { if let url = node.url.flatMap(URL.init(string:)) { open(url) } },
+                        isOpen: expanded.contains(node.id),
+                        dragging: dragging == node.id,
+                        toggle: node.isFolder ? { toggle(node.id) } : nil,
+                        moveTargets: bookmarks.destinations(for: node),
+                        moveTo: { bookmarks.move(node.id, into: $0) },
+                        remove: { bookmarks.remove(node.id) }
+                    )
+                    .onDrag {
+                        dragging = node.id
+                        return NSItemProvider(object: node.id.uuidString as NSString)
+                    }
+                    .modifier(DropOnto(active: node.isFolder) { providers in drop(providers, into: node.id) })
+                    if node.isFolder, expanded.contains(node.id), node.children?.isEmpty != false {
+                        Text("Empty")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Palette.faint)
+                            .padding(.leading, indent(depth + 1) + 26)
+                            .padding(.vertical, 5)
+                    }
+                }
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(overRoot ? Palette.wash : .clear)
         .onDrop(of: [.text], isTargeted: $overRoot) { providers in drop(providers, into: nil) }
-    }
-
-    @ViewBuilder
-    private func rows(_ nodes: [Bookmark], depth: Int) -> some View {
-        ForEach(nodes) { node in
-            Row(
-                node: node,
-                depth: depth,
-                open: node.isFolder ? nil : { open(URL(string: node.url!)!) },
-                isOpen: expanded.contains(node.id),
-                dragging: dragging == node.id,
-                toggle: node.isFolder ? { toggle(node.id) } : nil,
-                moveTargets: Bookmarks.folders(bookmarks.roots).filter { !Bookmarks.holds($0.node.id, node) },
-                moveTo: { bookmarks.move(node.id, into: $0) },
-                remove: { bookmarks.remove(node.id) }
-            )
-            .onDrag {
-                dragging = node.id
-                return NSItemProvider(object: node.id.uuidString as NSString)
-            }
-            .modifier(DropOnto(active: node.isFolder) { providers in drop(providers, into: node.id) })
-
-            if node.isFolder, expanded.contains(node.id) {
-                if let kids = node.children, !kids.isEmpty {
-                    // Type-erased: a view that calls itself can't let Swift
-                    // infer its own opaque return type from its own body.
-                    AnyView(rows(kids, depth: depth + 1))
-                } else {
-                    Text("Empty")
-                        .font(.system(size: 12))
-                        .foregroundStyle(Palette.faint)
-                        .padding(.leading, indent(depth + 1) + 26)
-                        .padding(.vertical, 5)
-                }
-            }
-        }
     }
 
     private func toggle(_ id: Bookmark.ID) {

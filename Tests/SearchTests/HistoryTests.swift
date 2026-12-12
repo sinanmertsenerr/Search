@@ -133,4 +133,47 @@ struct HistoryTests {
             #expect(history.suggestions(for: query).first?.url == url)
         }
     }
+
+    @Test func folderDestinationsFollowEditsAndExcludeDescendants() throws {
+        let marks = Bookmarks(file: nil)
+        let site = Bookmark.site("Page", try #require(URL(string: "https://example.org/page")))
+        let nested = Bookmark.folder("Inner", [site])
+        let outer = Bookmark.folder("Outer", [nested])
+        let other = Bookmark.folder("Other", [])
+        marks.take([outer, other], from: "Fixture")
+        #expect(marks.count == 1)
+        #expect(marks.destinations(for: site).map(\.depth) == [0, 1, 0])
+        #expect(marks.destinations(for: outer).map(\.node.id) == [other.id])
+        #expect(marks.destinations(for: other).map(\.node.id) == [outer.id, nested.id])
+        marks.move(nested.id, into: other.id)
+        #expect(marks.destinations(for: other).map(\.node.id) == [outer.id])
+        marks.update(other.id, title: "Renamed", url: nil)
+        #expect(marks.folders.map(\.node.title) == ["Outer", "Renamed", "Inner"])
+        marks.remove(other.id)
+        #expect(marks.folders.map(\.node.id) == [outer.id])
+        #expect(marks.count == 0)
+    }
+
+    @Test func diskLimitKeepsStrongestVisitsAndClearWins() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let store = History(file: file)
+        let now = Date()
+        for i in 1...10_001 {
+            let url = try #require(URL(string: "https://example.org/\(i)"))
+            store.take(url, title: "Page \(i)", count: i, last: now)
+        }
+        store.settle()
+        store.flush()
+        let kept = History(file: file).everything()
+        #expect(kept.count == 10_000)
+        #expect(kept.map(\.count).min() == 2)
+        #expect(kept.map(\.count).max() == 10_001)
+        store.forget()
+        #expect(History(file: file).everything().isEmpty)
+        store.take(try #require(URL(string: "https://example.org/new")), title: "New", count: 1, last: now)
+        store.settle()
+        store.flush()
+        #expect(History(file: file).everything().map(\.title) == ["New"])
+    }
 }

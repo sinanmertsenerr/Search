@@ -405,7 +405,7 @@ final class History: ObservableObject {
     /// four thousand times sits ahead of one opened forty without drowning
     /// how well each matches what was typed.
     private func standing(_ visit: Visit, now: Date) -> Double {
-        log1p(frecency(visit, now: now)) + (visit.key.contains("/") ? 0 : 1.5)
+        log1p(Self.frecency(visit, now: now)) + (visit.key.contains("/") ? 0 : 1.5)
     }
 
     /// Where the match falls decides most of the ordering: the start of the
@@ -472,7 +472,7 @@ final class History: ObservableObject {
 
     /// Often, and lately. A month-old visit counts for about a third of a
     /// fresh one, which is roughly how long a habit takes to stop being one.
-    private func frecency(_ visit: Visit, now: Date) -> Double {
+    private nonisolated static func frecency(_ visit: Visit, now: Date) -> Double {
         let days = max(0, now.timeIntervalSince(visit.last) / 86_400)
         return Double(visit.count) * exp(-days / 30)
     }
@@ -557,16 +557,22 @@ final class History: ObservableObject {
         saving = false
         guard let file else { return }
         let moment = Date()
-        // A cap, so the file can't grow without end. What goes is what has
-        // been visited least and longest ago. Ten thousand, now that each
-        // video and each search is a place of its own: 2.5 MB, read in
-        // about 20 ms at launch.
-        let list = visits.values
-            .sorted { frecency($0, now: moment) > frecency($1, now: moment) }
-            .prefix(10_000)
-            .map { $0 }
+        // Capture the copy-on-write snapshot here. The serial writer owns
+        // the work of trimming it, including for a final synchronous flush.
+        let snapshot = visits
         let folder = file.deletingLastPathComponent()
         let put: @Sendable () -> Void = {
+            let limit = 10_000
+            let list: [Visit]
+            if snapshot.count <= limit {
+                list = Array(snapshot.values)
+            } else {
+                // Score once per entry. Keep the original order on ties.
+                list = snapshot.values.map { ($0, Self.frecency($0, now: moment)) }
+                    .sorted { $0.1 > $1.1 }
+                    .prefix(limit)
+                    .map { $0.0 }
+            }
             guard let data = try? JSONEncoder().encode(list) else { return }
             try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             try? data.write(to: file, options: .atomic)

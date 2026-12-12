@@ -52,6 +52,8 @@ in [ROADMAP.md](ROADMAP.md).
 
 ### Fixed
 
+- Search reuses the bookmark folder list, loads General settings as you scroll, and trims large history files on the background writer. The site icon cache now has a memory budget.
+
 - Typing in the address field with a long history does less work per key. Search keeps just the best suggestions, picks the last eight pages for the History menu, and reuses the order of the full list as you narrow a search.
 - Large tab groups take less work to draw and close. Background tabs no longer wait for a window when Search starts, and sleeping tabs share a limited cache of previews.
 

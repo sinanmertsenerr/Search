@@ -178,7 +178,14 @@ struct SettingsPanel: View {
     }
 
     private var general: some View {
+        // Wait to build controls below the fold until they scroll into view.
         Card {
+            LazyVStack(spacing: 0) { generalRows }
+        }
+    }
+
+    @ViewBuilder private var generalRows: some View {
+        Group {
             Line("Sync settings through iCloud Drive", syncDetail) {
                 Switch(on: Binding(
                     get: { syncing },
