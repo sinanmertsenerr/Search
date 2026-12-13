@@ -27,7 +27,7 @@ struct SideAddress: View {
             if let tab = browser.active {
                 Watch(browser: browser, tab: tab)
             } else {
-                Face(browser: browser, address: nil)
+                Face(browser: browser, tab: nil, address: nil)
             }
         }
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(SideAddress.space)) } action: {
@@ -42,12 +42,14 @@ struct SideAddress: View {
         @ObservedObject var tab: Tab
 
         var body: some View {
-            Face(browser: browser, address: tab.isBlank ? nil : tab.address)
+            Face(browser: browser, tab: tab, address: tab.isBlank ? nil : tab.address)
         }
     }
 
     private struct Face: View {
         @ObservedObject var browser: Browser
+        @ObservedObject private var translator = Translator.shared
+        let tab: Tab?
         /// Nil for a tab with nowhere to be yet.
         let address: URL?
 
@@ -55,14 +57,27 @@ struct SideAddress: View {
 
         private var blank: Bool { address == nil }
 
+        private var showTranslate: Bool {
+            guard let tab, !blank, translator.canTranslate(tab) else { return false }
+            return hovering
+                || browser.translationOpen
+                || translator.isTranslated(tab.id)
+                || translator.hasCachedTranslation(tab.id)
+                || translator.isForeign(tab.id)
+        }
+
         var body: some View {
-            HStack(spacing: 4) {
+            HStack(spacing: 2) {
                 Text(blank ? "Enter a web address" : SideAddress.short(address))
                     .font(.system(size: 13))
                     .foregroundStyle(blank ? Palette.faint : (hovering ? Palette.ink : Palette.ink.opacity(0.75)))
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Spacer(minLength: 0)
+                if let tab, showTranslate {
+                    TranslateAddressDoor(browser: browser, tab: tab)
+                        .transition(.opacity)
+                }
                 // Quiet until the pointer is on it, as a tab's cross is.
                 if hovering, !blank {
                     Door(icon: "link", help: "Copy Address   ⌘⇧C") { browser.copyAddress() }
@@ -75,7 +90,7 @@ struct SideAddress: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(hovering ? Palette.wash : Palette.hover)
+                    .fill(hovering || browser.translationOpen ? Palette.wash : Palette.hover)
             )
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .onTapGesture { open() }
@@ -85,11 +100,13 @@ struct SideAddress: View {
             .opacity(browser.fieldInColumn ? 0 : 1)
             .animation(Motion.quick, value: hovering)
             .animation(Motion.quick, value: browser.fieldInColumn)
+            .animation(Motion.quick, value: showTranslate)
         }
 
         /// A blank tab's field is already up in the middle of the page, with
         /// the cursor in it: the click only puts the cursor back.
         private func open() {
+            browser.translationOpen = false
             if blank { browser.askFocus() } else { browser.edit() }
         }
     }

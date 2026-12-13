@@ -1189,19 +1189,34 @@ final class Bench: ObservableObject {
             guard let url = (request["url"] as? String).flatMap(Address.url(from:)) else { answer(["error": "bookmark needs a url"]); return }
             // "new": into a new tab, whose page has yet to be built.
             if request["new"] as? Bool == true { browser.newTab() }
-            guard let tab = browser.active else { answer(["error": "no tab to open it in"]); return }
+            guard let before = browser.active else { answer(["error": "no tab to open it in"]); return }
             browser.bookmarksOpen = true
-            let built = tab.built != nil
+            let built = before.built != nil
             var loading: Double?
             let start = CACurrentMediaTime()
-            let watch = tab.$loading.first(where: { $0 }).sink { _ in loading = (CACurrentMediaTime() - start) * 1000 }
+            var watch: AnyCancellable? = before.$loading.first(where: { $0 }).sink { _ in loading = (CACurrentMediaTime() - start) * 1000 }
             browser.pickBookmark(url)
             let returned = (CACurrentMediaTime() - start) * 1000
+            let target = browser.active ?? before
+            if target.id != before.id {
+                watch?.cancel()
+                if target.loading {
+                    loading = returned
+                } else {
+                    watch = target.$loading.first(where: { $0 }).sink { _ in loading = (CACurrentMediaTime() - start) * 1000 }
+                }
+            }
+            let place: String = switch target.place {
+            case .essential: "essential"
+            case .kept: "kept"
+            case .loose: "loose"
+            }
             Bench.whenResting(since: start) { rested in
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-                    watch.cancel()
+                    watch?.cancel()
                     answer(["returned": returned, "loading": loading ?? -1, "rested": rested,
-                            "viewWasBuilt": built, "listStillOpen": browser.bookmarksOpen, "sameTab": browser.active?.id == tab.id])
+                            "viewWasBuilt": built, "listStillOpen": browser.bookmarksOpen,
+                            "sameTab": target.id == before.id, "place": place])
                 }
             }
 
@@ -1774,7 +1789,7 @@ final class Bench: ObservableObject {
             let translator = Translator.shared
             guard let tab = find(request, in: browser) ?? browser.active else { answer(["error": "no tab"]); return }
             let action = request["action"] as? String ?? ""
-            guard ["", "off", "read", "menu"].contains(action) || Store.testing else {
+            guard ["", "off", "read", "menu", "popover"].contains(action) || Store.testing else {
                 answer(["error": "translate \(action) only works on a --test run"]); return
             }
             let menus = ["target": translator.targetMenu, "source": translator.sourceMenu, "rules": translator.rulesMenu]
@@ -1823,6 +1838,25 @@ final class Bench: ObservableObject {
                     answer(["menu": TranslateMenu.describe(entries)])
                     return
                 }
+            case "popover":
+                guard let path = request["path"] as? String else { answer(["error": "popover needs a path"]); return }
+                let host = NSHostingView(rootView: AnyView(TranslatePopover(browser: browser, tab: tab).fixedSize()))
+                host.frame = NSRect(origin: .zero, size: host.fittingSize)
+                let window = NSWindow(contentRect: host.frame, styleMask: .borderless, backing: .buffered, defer: false)
+                window.appearance = NSApp.effectiveAppearance
+                window.contentView = host
+                host.layoutSubtreeIfNeeded()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                    host.frame = NSRect(origin: .zero, size: host.fittingSize)
+                    guard let picture = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { answer(["error": "nothing drawn"]); return }
+                    host.cacheDisplay(in: host.bounds, to: picture)
+                    do {
+                        try picture.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+                        answer(["saved": path])
+                    } catch { answer(["error": error.localizedDescription]) }
+                    window.contentView = nil
+                }
+                return
             default: break
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
@@ -1830,7 +1864,8 @@ final class Bench: ObservableObject {
                 let site = Translator.site(of: tab.address)
                 answer(["language": translator.read[tab.id]?.code ?? "", "detected": translator.read[tab.id]?.detected ?? "",
                         "target": translator.target, "readable": translator.readable,
-                        "translated": translator.translated.contains(tab.id), "offered": translator.offered == tab.id,
+                        "translated": translator.translated.contains(tab.id), "cached": translator.hasCachedTranslation(tab.id),
+                        "offered": translator.offered == tab.id,
                         "settled": translator.settled == tab.id, "nudge": translator.nudge ?? "", "trouble": translator.trouble ?? "",
                         "sent": progress?.sent ?? 0, "done": progress?.done ?? 0,
                         "site": site ?? "", "siteRule": site.flatMap { translator.rule(site: $0, shy: tab.shy)?.rawValue } ?? "",

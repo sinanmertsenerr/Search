@@ -474,6 +474,8 @@ def main(argv):
             elif rest[0] == "menu" and len(rest) in (2, 3) and rest[1] in ("target", "source", "rules"):
                 request["which"] = rest[1]
                 if len(rest) == 3: request["pick"] = rest[2]
+            elif rest[0] == "popover" and len(rest) == 2:
+                request["path"] = os.path.abspath(rest[1])
             else: sys.exit(usage)
     elif verb == "autofill":
         if args:

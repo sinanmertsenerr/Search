@@ -950,10 +950,7 @@ struct SideBar: View {
     private var foot: some View {
         HStack(spacing: 2) {
             if browser.prefs.usesSpaces { SpaceDot(browser: browser) }
-            Door(icon: "bookmark", help: "Bookmarks") { browser.bookmarksOpen.toggle() }
-                .popover(isPresented: $browser.bookmarksOpen, arrowEdge: .trailing) {
-                    BookmarksDropdown(browser: browser, bookmarks: browser.bookmarks)
-                }
+            BookmarkDoor(browser: browser, bookmarks: browser.bookmarks, edge: .trailing)
             Spacer(minLength: 0)
             if prefs.newTabInFoot {
                 Door(icon: "plus", help: "New tab   ⌘T") { browser.newTab() }

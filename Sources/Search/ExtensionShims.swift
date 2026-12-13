@@ -3598,7 +3598,14 @@ enum ExtensionShims {
             guard let url = browser.destination(for: spec["text"] as? String ?? "") else { return nil }
             switch spec["disposition"] as? String {
             case "NEW_TAB", "NEW_WINDOW": browser.open(url, foreground: true)
-            default: browser.visit(url)
+            default:
+                if let active = browser.active, !active.floating {
+                    active.go(to: url)
+                    browser.editing = false
+                    browser.typed = ""
+                } else {
+                    browser.open(url, foreground: true, from: browser.active)
+                }
             }
             return nil
 

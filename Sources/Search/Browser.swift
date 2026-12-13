@@ -67,20 +67,102 @@ final class Browser: NSObject, ObservableObject {
     // MARK: - bookmarks
 
     let bookmarks = Bookmarks()
-    /// The full list, for taking things out.
-    @Published var bookmarking = false
-    /// The dropdown off the button.
-    @Published var bookmarksOpen = false
+    /// The full manager panel (⌥⌘B).
+    @Published var bookmarking = false {
+        didSet { if bookmarking { dismissBookmarkNotice() } }
+    }
+    /// The drill-down popover off the bookmark door.
+    @Published var bookmarksOpen = false {
+        didSet { if bookmarksOpen { dismissBookmarkNotice() } }
+    }
+    /// The translation popover anchored to the sidebar address pill.
+    @Published var translationOpen = false
+    /// Incremented when a page is saved, so the bookmark door gives a subtle pulse.
+    @Published var bookmarkPulse = 0
+    /// Optional bookmark to open directly in inline-edit mode when the popover appears.
+    var editingBookmarkID: Bookmark.ID?
+    /// Inner Escape handler installed by BookmarksPanel so Escape cancels an
+    /// active inline edit, folder rename/create, or multi-select before closing.
+    var bookmarkPanelCancel: (() -> Bool)?
 
-    /// ⇧⌘B. The page you are on, at the end of the list.
-    func bookmarkCurrent() {
+    /// The one-beat bottom capsule shown after saving or removing a bookmark.
+    enum BookmarkNotice: Equatable {
+        case saved(Bookmark.ID)
+        case removed(Bookmarks.Removed)
+    }
+
+    @Published var bookmarkNotice: BookmarkNotice?
+    private var bookmarkNoticeTimer: DispatchWorkItem?
+    private var bookmarkNoticeHeld = false
+
+    /// ⇧⌘B, or clicking Save inside the popover. Saves immediately into
+    /// `folderID` (or top level) with no modal interruption; if already saved,
+    /// raises the Saved Capsule so the user can refile, rename or remove it.
+    func bookmarkCurrent(into folderID: Bookmark.ID? = nil, quietly: Bool = false) {
         guard let tab = active, let url = tab.address else { return }
-        guard !bookmarks.contains(url) else {
-            announce("Already a bookmark")
+        if let existing = bookmarks.find(url: url) {
+            if !quietly { showBookmarkNotice(.saved(existing.node.id), duration: 4.8) }
             return
         }
-        bookmarks.add(url, title: tab.title)
-        announce("Bookmarked")
+        guard let made = bookmarks.add(url, title: tab.title, into: folderID) else { return }
+        bookmarkPulse += 1
+        if !quietly, !bookmarksOpen {
+            showBookmarkNotice(.saved(made.id), duration: 4.4)
+        }
+    }
+
+    func removeBookmark(_ id: Bookmark.ID) {
+        guard let removed = bookmarks.remove(id) else { return }
+        showBookmarkNotice(.removed(removed), duration: 5.0)
+    }
+
+    func restoreBookmark(_ removed: Bookmarks.Removed) {
+        bookmarks.restore(removed)
+        dismissBookmarkNotice()
+        bookmarkPulse += 1
+    }
+
+    func showBookmarkNotice(_ notice: BookmarkNotice, duration: TimeInterval = 4.4) {
+        bookmarkNoticeTimer?.cancel()
+        bookmarkNoticeHeld = false
+        withAnimation(Motion.settle) { bookmarkNotice = notice }
+        scheduleBookmarkNoticeDismiss(after: duration)
+    }
+
+    func holdBookmarkNotice(_ hold: Bool) {
+        bookmarkNoticeHeld = hold
+        if hold {
+            bookmarkNoticeTimer?.cancel()
+            bookmarkNoticeTimer = nil
+        } else if bookmarkNotice != nil {
+            scheduleBookmarkNoticeDismiss(after: 2.6)
+        }
+    }
+
+    func refreshBookmarkNoticeTimer() {
+        guard bookmarkNotice != nil, !bookmarkNoticeHeld else { return }
+        scheduleBookmarkNoticeDismiss(after: 3.2)
+    }
+
+    func dismissBookmarkNotice() {
+        bookmarkNoticeTimer?.cancel()
+        bookmarkNoticeTimer = nil
+        bookmarkNoticeHeld = false
+        if bookmarkNotice != nil {
+            withAnimation(Motion.settle) { bookmarkNotice = nil }
+        }
+    }
+
+    private func scheduleBookmarkNoticeDismiss(after seconds: TimeInterval) {
+        bookmarkNoticeTimer?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, !self.bookmarkNoticeHeld else { return }
+                withAnimation(Motion.settle) { self.bookmarkNotice = nil }
+            }
+        }
+        bookmarkNoticeTimer = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
     }
 
     /// Another browser's bookmarks, folders and all — and, behind them, the
@@ -123,7 +205,12 @@ final class Browser: NSObject, ObservableObject {
 
     /// The address field, raised over a page by ⌘L. A blank tab shows it
     /// without being asked — there is nothing else for that tab to show.
-    @Published var editing = false { didSet { if !editing { opening = false } } }
+    @Published var editing = false {
+        didSet {
+            if editing { translationOpen = false }
+            if !editing { opening = false }
+        }
+    }
     /// The field is up over the page for a tab that doesn't exist yet (the
     /// new tab over the page, in Settings): where it goes opens one, and
     /// Escape leaves nothing behind.
@@ -1808,6 +1895,7 @@ final class Browser: NSObject, ObservableObject {
         // A peek is over the tab it was opened from; another tab puts it away.
         if peekTab != nil, tab.id != activeID { closePeek() }
         cancelTabEdit()
+        translationOpen = false
         summoning = false
         suggesting = nil
         guard tab.id != activeID else { return }
@@ -1825,7 +1913,11 @@ final class Browser: NSObject, ObservableObject {
         // opens the moment you look at it — and only if there was nothing to
         // wake is this the other case, one whose page quietly died while you
         // were elsewhere, which revive() checks for on its own.
-        if !tab.wake() { tab.revive() }
+        let woke = tab.wake()
+        if !woke {
+            tab.revive()
+            Translator.shared.tabActivated(tab, browser: self)
+        }
         rememberSession()
         editing = false
         typed = ""
@@ -2257,13 +2349,29 @@ final class Browser: NSObject, ObservableObject {
         }
     }
 
-    /// A bookmark, or a page from a list of them: into the tab you are on,
-    /// the way every bookmarks bar has ever worked — into a new one with ⌘
-    /// held, or when the one you are on is busy playing in the float.
+    /// A bookmark, opened as a normal tab: an empty ordinary tab takes the page
+    /// rather than staying behind as a blank one; otherwise the bookmark gets a
+    /// new normal tab of its own, leaving Essentials, pinned tabs, and loaded
+    /// pages untouched. Holding ⌘ opens it in a background tab (or foreground
+    /// with ⌘⇧, following the ⌘-click setting).
     func visit(_ url: URL) {
-        let apart = NSApp.currentEvent?.modifierFlags.contains(.command) ?? false
-        if let active, !apart, !active.floating {
-            active.go(to: url)
+        let mods = NSApp.currentEvent?.modifierFlags ?? []
+        if mods.contains(.command) {
+            let foreground = mods.contains(.shift) != prefs.commandClickFront
+            if foreground {
+                open(url, foreground: true, from: active)
+            } else {
+                openBehind(url, from: active)
+            }
+            return
+        }
+        if let active, active.place == .loose, active.group == nil, active.isBlank, !active.bench, !active.floating {
+            let page = Browser.page(url)
+            if Browser.extensionConfiguration(for: page) != nil {
+                replaceBlank(active, with: page)
+            } else {
+                active.go(to: page)
+            }
             editing = false
             typed = ""
         } else {
@@ -2277,6 +2385,7 @@ final class Browser: NSObject, ObservableObject {
     func pickBookmark(_ url: URL) {
         bookmarking = false
         bookmarksOpen = false
+        dismissBookmarkNotice()
         visit(url)
     }
 
@@ -2631,7 +2740,9 @@ final class Browser: NSObject, ObservableObject {
         // The title may still be the last page's; it is put right as the
         // page sets its own (see retitle).
         tab.onMovedInPlace = { [weak self] tab, from, to in
-            guard let self, !tab.shy, !tab.bench, History.key(for: from) != History.key(for: to) else { return }
+            guard let self, History.key(for: from) != History.key(for: to) else { return }
+            Translator.shared.movedInPlace(tab, browser: self)
+            guard !tab.shy, !tab.bench else { return }
             history.record(to, title: tab.title)
         }
 

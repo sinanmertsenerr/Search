@@ -213,6 +213,7 @@ struct SearchApp: App {
                     .keyboardShortcut(shortcuts.menu(.addBookmark))
                     .disabled(browser.active?.isBlank ?? true)
                 Button("Show Bookmarks…") { browser.bookmarking = true }
+                    .keyboardShortcut(shortcuts.menu(.bookmarks))
                 Button("Import Bookmarks…") { browser.importBookmarks() }
                 Button("Export Bookmarks…") { browser.exportBookmarks() }
                 Toggle("Show Bookmarks Bar", isOn: Binding(
@@ -403,7 +404,7 @@ struct ContentView: View {
 
             // The bookmarks bar, under the strip or beside the column's top.
             if barShown {
-                BookmarksBar(browser: browser, bookmarks: browser.bookmarks)
+                BookmarksBar(browser: browser, bookmarks: browser.bookmarks, prefs: browser.prefs)
                     .padding(.leading, chrome.width)
                     .padding(.top, band)
                     .transition(.opacity)
@@ -500,10 +501,11 @@ struct ContentView: View {
         CGSize(width: sidebar ? browser.prefs.sideWidth : 0, height: band + (barShown ? BookmarksBar.height : 0))
     }
 
-    /// The bookmarks bar is up: asked for, there are bookmarks, and the tabs
-    /// aren't folded away or under a video filling the screen.
+    /// The bookmarks bar is up: asked for, and the tabs aren't folded away or
+    /// under a video filling the screen. Shown even when empty so turning the
+    /// setting on gives immediate feedback.
     private var barShown: Bool {
-        browser.prefs.bookmarksBar && !browser.bookmarks.isEmpty && !browser.folded
+        browser.prefs.bookmarksBar && !browser.folded
             && browser.active?.immersed != true
     }
 
@@ -536,6 +538,9 @@ struct ContentView: View {
     private var bars: some View {
         VStack(spacing: 8) {
             announcement
+            if !browser.bookmarking {
+                BookmarkSavedCapsule(browser: browser, bookmarks: browser.bookmarks)
+            }
 
             if let offer = browser.offering {
                 keepAsking(offer)
@@ -553,7 +558,7 @@ struct ContentView: View {
         }
         .padding(.bottom, 30)
         .animation(Motion.settle, value: browser.veiling)
-
+        .animation(Motion.settle, value: browser.bookmarkNotice)
         .animation(Motion.settle, value: browser.offering)
         .animation(Motion.settle, value: browser.claudeAsking)
     }
@@ -1043,7 +1048,12 @@ struct ContentView: View {
                 return true
             }
             if browser.bookmarking {
+                if browser.bookmarkPanelCancel?() == true { return true }
                 browser.bookmarking = false
+                return true
+            }
+            if browser.bookmarkNotice != nil {
+                browser.dismissBookmarkNotice()
                 return true
             }
             if browser.managing {
@@ -1227,6 +1237,7 @@ struct ContentView: View {
                 browser.pasteAndGo()
             }
         case .addBookmark: browser.bookmarkCurrent()
+        case .bookmarks: browser.bookmarking.toggle()
         case .sidebar: browser.toggleSidebar()
         // The column or the strip, folded away (see Fold.swift).
         case .foldSidebar: browser.toggleFold()

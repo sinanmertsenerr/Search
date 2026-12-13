@@ -132,7 +132,7 @@ enum Command: String, CaseIterable, Identifiable {
     case sidebar, foldSidebar
     case zoomIn, zoomOut, actualSize
     case hideElements, undoHide, hiddenOnSite
-    case history, downloads, passwords, settings
+    case history, downloads, bookmarks, passwords, settings
     case webInspector, javaScriptConsole, inspectElement
 
     var id: String { rawValue }
@@ -164,7 +164,7 @@ enum Command: String, CaseIterable, Identifiable {
             return .find
         case .sidebar, .foldSidebar, .zoomIn, .zoomOut, .actualSize:
             return .window
-        case .history, .downloads, .passwords, .settings:
+        case .history, .downloads, .bookmarks, .passwords, .settings:
             return .panels
         case .webInspector, .javaScriptConsole, .inspectElement:
             return .developer
@@ -210,6 +210,7 @@ enum Command: String, CaseIterable, Identifiable {
         case .hiddenOnSite: return "Hidden on this site"
         case .history: return "History"
         case .downloads: return "Downloads"
+        case .bookmarks: return "Bookmarks"
         case .passwords: return "Passwords"
         case .settings: return "Settings"
         case .webInspector: return "Web Inspector"
@@ -262,6 +263,7 @@ enum Command: String, CaseIterable, Identifiable {
         case .hiddenOnSite: return Keys("u", shift: true)
         case .history: return Keys("y")
         case .downloads: return Keys("j", shift: true)
+        case .bookmarks: return Keys("b", option: true)
         case .passwords: return Keys("l", option: true)
         case .settings: return Keys(",")
         case .webInspector: return Keys("i", option: true)

@@ -163,6 +163,10 @@ struct Omnibox: View {
                             .background(Palette.wash, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
                     }
                     .fixedSize()
+                } else if rich && offer.kind == .bookmark {
+                    Image(systemName: "bookmark.fill")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(Palette.muted)
                 }
             }
             .padding(.horizontal, 12)
@@ -194,6 +198,10 @@ struct Omnibox: View {
                     .fill(Palette.ink.opacity(0.55))
                     .frame(width: 5, height: 5)
                     .padding(.horizontal, 2)
+            case .bookmark:
+                Image(systemName: "bookmark.fill")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(Palette.muted)
             default:
                 EmptyView()
             }

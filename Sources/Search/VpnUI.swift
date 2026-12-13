@@ -632,7 +632,7 @@ struct VpnSettings: View {
                 Rule()
                 field("Obfuscation password", "Salamander — leave empty for none", text: $draft.obfs, secret: true)
                 Rule()
-                field("Call relay", "TURN on the server, for Discord and other calls. Empty: calls are blocked while it's on", text: $draft.turn)
+                field("Call relay", "host:port (defaults to search:search) or user:pass@host:port — use lt-cred-mech on the server's TURN relay for reliable calls. Empty blocks calls while it's on", text: $draft.turn)
                 Rule()
                 Line("Bandwidth", "Mbps up and down for Brutal, a little under the line's real rate. Empty for BBR") {
                     HStack(spacing: 6) {
@@ -668,6 +668,10 @@ struct VpnSettings: View {
                 Rule()
                 Line("How it works", "Search starts its own Hysteria client and sends only its pages through it, by a proxy on loopback. Other apps, and the rest of the Mac, keep their own connection. While it's on, a page that can't reach the tunnel fails rather than going around it. Calls (WebRTC) can't use a proxy, so they go relay-only through the server's TURN relay, reached through the tunnel — or, with no relay, don't connect") {
                     Pill("Log") { vpn.openLog() }
+                }
+                Rule()
+                Line("Server setup", "Calls need a loopback TURN server (coturn with lt-cred-mech) running alongside Hysteria 2 on your server") {
+                    Pill("Setup guide") { openSetupGuide() }
                 }
             }
         }
@@ -766,5 +770,15 @@ struct VpnSettings: View {
         panel.directoryURL = URL(fileURLWithPath: "/opt/homebrew/bin")
         guard panel.runModal() == .OK, let url = panel.url else { return }
         vpn.pickProgram(url.path)
+    }
+
+    private func openSetupGuide() {
+        let url = URL(string: "https://github.com/caisergan/Search/blob/personal/docs/vpn.md")!
+        if let front = Browser.front {
+            front.tuning = false
+            front.open(url, foreground: true)
+        } else {
+            NSWorkspace.shared.open(url)
+        }
     }
 }

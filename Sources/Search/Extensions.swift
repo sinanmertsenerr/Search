@@ -199,10 +199,34 @@ final class Extensions: NSObject, ObservableObject {
         return adapter(for: tab)
     }
 
+    // WebKit may ask every tab for its index during one synchronous update.
+    // Keep the lookup only for that update, respecting private tab and popup rules
+    // by using the same windowTabs list as individual queries.
+    private struct IndexBatch {
+        var positions: [Tab.ID: Int]?
+    }
+    private var batch: IndexBatch?
+
+    fileprivate func windowIndex(of id: Tab.ID) -> Int {
+        guard batch != nil else { return windowTabs.firstIndex { $0.id == id } ?? NSNotFound }
+        if batch?.positions == nil {
+            var positions: [Tab.ID: Int] = [:]
+            for (index, tab) in windowTabs.enumerated() where positions[tab.id] == nil {
+                positions[tab.id] = index
+            }
+            batch?.positions = positions
+        }
+        return batch?.positions?[id] ?? NSNotFound
+    }
+
     private func follow(_ tabs: [Tab]) {
+        batch = IndexBatch()
+        defer { batch = nil }
         let now = tabs.filter(seen)
         let ids = now.map(\.id)
-        let gone = order.filter { !ids.contains($0) }
+        let kept = Set(ids)
+        let before = Set(order)
+        let gone = order.filter { !kept.contains($0) }
         for id in gone {
             let popup = popups.removeValue(forKey: id)
             if let adapter = adapters[id] { controller.didCloseTab(adapter, windowIsClosing: popup != nil) }
@@ -210,14 +234,14 @@ final class Extensions: NSObject, ObservableObject {
             adapters[id] = nil
             watching[id] = nil
         }
-        for tab in now where !order.contains(tab.id) {
+        for tab in now where !before.contains(tab.id) {
             controller.didOpenTab(adapter(for: tab))
             watch(tab)
         }
         // Moves: anything whose position changed among the ones that stayed.
-        let stayed = order.filter { ids.contains($0) }
-        let newOrder = ids.filter { stayed.contains($0) }
-        for (index, id) in stayed.enumerated() where newOrder.firstIndex(of: id) != index {
+        let stayed = order.filter { kept.contains($0) }
+        let newOrder = ids.filter { before.contains($0) }
+        for (index, id) in stayed.enumerated() where !newOrder.indices.contains(index) || newOrder[index] != id {
             if let adapter = adapters[id] { controller.didMoveTab(adapter, from: index, in: window) }
         }
         order = ids
@@ -240,6 +264,8 @@ final class Extensions: NSObject, ObservableObject {
     private func activated(from old: Tab.ID?, to new: Tab.ID?) {
         guard let new, let tab = browser?.tabs.first(where: { $0.id == new }), seen(tab) else { return }
         let previous = old.flatMap { id in browser?.tabs.first(where: { $0.id == id }) }.map(adapter(for:))
+        batch = IndexBatch()
+        defer { batch = nil }
         controller.didActivateTab(adapter(for: tab), previousActiveTab: previous)
         actionsChanged += 1
     }
@@ -1217,7 +1243,7 @@ final class ExtensionTab: NSObject, WKWebExtensionTab {
     func indexInWindow(for context: WKWebExtensionContext) -> Int {
         guard let tab else { return NSNotFound }
         if owner.popups[tab.id] != nil { return 0 }
-        return owner.windowTabs.firstIndex { $0.id == tab.id } ?? NSNotFound
+        return owner.windowIndex(of: tab.id)
     }
 
     func webView(for context: WKWebExtensionContext) -> WKWebView? { tab?.built }

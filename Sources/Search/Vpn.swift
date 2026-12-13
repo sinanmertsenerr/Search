@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 import Network
 import WebKit
@@ -50,8 +51,9 @@ struct VpnServer: Codable, Equatable {
     var up = ""
     var down = ""
     /// The TURN relay for calls, as the server sees it: on the server's own
-    /// loopback, reached through the tunnel. Empty: calls are blocked while
-    /// the VPN is on.
+    /// loopback, reached through the tunnel. Accepts `host:port` (defaults to
+    /// `search:search`) or `user:pass@host:port`. Empty: calls are blocked
+    /// while the VPN is on.
     var turn = "127.0.0.1:3478"
 
     init() {}
@@ -73,7 +75,29 @@ struct VpnServer: Codable, Equatable {
         turn = try c.decodeIfPresent(String.self, forKey: .turn) ?? blank.turn
     }
 
-    var relaysCalls: Bool { !turn.trimmingCharacters(in: .whitespaces).isEmpty }
+    private var turnParts: (username: String, credential: String, remote: String) {
+        let raw = turn.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let at = raw.lastIndex(of: "@") else {
+            return ("search", "search", raw)
+        }
+        let userinfo = raw[..<at]
+        let remote = raw[raw.index(after: at)...].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let colon = userinfo.firstIndex(of: ":") else {
+            return ("search", "search", remote)
+        }
+        let user = String(userinfo[..<colon])
+        let pass = String(userinfo[userinfo.index(after: colon)...])
+        guard !user.isEmpty, !pass.isEmpty else {
+            return ("search", "search", remote)
+        }
+        return (user, pass, remote)
+    }
+
+    var turnRemote: String { turnParts.remote }
+    var turnUsername: String { turnParts.username }
+    var turnCredential: String { turnParts.credential }
+
+    var relaysCalls: Bool { !turnRemote.isEmpty }
 
     var configured: Bool { !server.trimmingCharacters(in: .whitespaces).isEmpty }
 
@@ -134,7 +158,7 @@ struct VpnServer: Codable, Equatable {
         lines += ["socks5:", "  listen: 127.0.0.1:\(port)", "  disableUDP: true"]
         if relaysCalls, turnPort != 0 {
             lines += ["udpForwarding:", "  - listen: 127.0.0.1:\(turnPort)",
-                      "    remote: \(quoted(trimmed(turn)))", "    timeout: 300s"]
+                      "    remote: \(quoted(turnRemote))", "    timeout: 300s"]
         }
         return lines.joined(separator: "\n") + "\n"
     }
@@ -353,6 +377,7 @@ final class Vpn: ObservableObject {
         // On already — connecting, or given up and waiting for Try again.
         guard configured, !wanted else { return }
         wanted = true
+        relay.callsAuth(username: server.turnUsername, credential: server.turnCredential)
         openCalls()
         updateCalls()
         Store.settings.set(true, forKey: "vpn.on")
@@ -386,6 +411,7 @@ final class Vpn: ObservableObject {
     func use(_ server: VpnServer) {
         server.save()
         self.server = server
+        relay.callsAuth(username: server.turnUsername, credential: server.turnCredential)
         if !server.configured {
             turnOff()
             // Hysteria's config has the password in it.
@@ -450,6 +476,7 @@ final class Vpn: ObservableObject {
         try? files.createDirectory(at: Vpn.folder, withIntermediateDirectories: true)
         try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: Vpn.folder.path)
         do {
+            relay.callsAuth(username: server.turnUsername, credential: server.turnCredential)
             if server.relaysCalls { openCalls() }
             hysteriaTurnPort = server.relaysCalls ? Relay.freePort(udp: true) ?? 0 : 0
             try server.yaml(port: port, turnPort: hysteriaTurnPort).write(to: Vpn.config, atomically: true, encoding: .utf8)
@@ -592,6 +619,7 @@ final class Vpn: ObservableObject {
     /// The calls' relay listening, at the port pages were told if it can,
     /// at another (and pages told) if not.
     private func openCalls() {
+        relay.callsAuth(username: server.turnUsername, credential: server.turnCredential)
         guard server.relaysCalls else { return }
         if turnPort != 0, relay.startCalls(turnPort) { return }
         let before = turnPort
@@ -607,9 +635,24 @@ final class Vpn: ObservableObject {
         return "turn:127.0.0.1:\(turnPort)?transport=udp"
     }
 
+    private static func jsString(_ value: String?) -> String {
+        guard let value else { return "null" }
+        guard let data = try? JSONSerialization.data(withJSONObject: [value], options: [.withoutEscapingSlashes]),
+              let array = String(data: data, encoding: .utf8),
+              array.count >= 2 else {
+            return "\"\""
+        }
+        return String(array.dropFirst().dropLast())
+            .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+            .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+    }
+
     private var callsState: String {
-        let url = callsRelay.map { "\"\($0)\"" } ?? "null"
-        return "window[\"\(Vpn.key)\"] && window[\"\(Vpn.key)\"]({ relay: \(wanted), url: \(url) });"
+        let relayURL = callsRelay
+        let url = Vpn.jsString(relayURL)
+        let username = Vpn.jsString(relayURL == nil ? nil : server.turnUsername)
+        let credential = Vpn.jsString(relayURL == nil ? nil : server.turnCredential)
+        return "window[\"\(Vpn.key)\"] && window[\"\(Vpn.key)\"]({ relay: \(wanted), url: \(url), username: \(username), credential: \(credential) });"
     }
 
     private func shim(_ controller: WKUserContentController) {
@@ -649,8 +692,8 @@ final class Vpn: ObservableObject {
     (() => {
       const w = window, Native = w.RTCPeerConnection, KEY = "\(key)";
       if (!Native || Object.prototype.hasOwnProperty.call(w, KEY)) return;
-      let mode = { relay: false, url: null };
-      const sign = (m) => m.relay ? "relay " + m.url : "direct";
+      let mode = { relay: false, url: null, username: null, credential: null };
+      const sign = (m) => m.relay ? "relay " + JSON.stringify([m.url || null, m.username || "search", m.credential || "search"]) : "direct";
       // Connections made so far, and the way each was made: one made the
       // other way is closed when the VPN switches — the page (Discord, say)
       // makes it again, the new way, rather than a call carrying on around
@@ -659,7 +702,7 @@ final class Vpn: ObservableObject {
       const fix = (config) => {
         if (!mode.relay) return config;
         const c = Object.assign({}, config || {});
-        c.iceServers = mode.url ? [{ urls: [mode.url], username: "search", credential: "search" }] : [];
+        c.iceServers = mode.url ? [{ urls: [mode.url], username: mode.username || "search", credential: mode.credential || "search" }] : [];
         c.iceTransportPolicy = "relay";
         return c;
       };
@@ -1138,15 +1181,31 @@ final class Relay: @unchecked Sendable {
     private var callsListener: NWListener?
     private var callsGeneration = 0
     private var callsUpstream: UInt16?
+    private var callsUsername = "search"
+    private var callsCredential = "search"
     private var flows: [ObjectIdentifier: Flow] = [:]
     private var sweeping = false
+
+    enum TurnAuth {
+        case detecting
+        case native
+        case wrapNoAuth(realm: String, nonce: String, key: SymmetricKey, cachedAllocate: Data)
+    }
 
     final class Flow {
         let inbound: NWConnection
         var outbound: NWConnection?
         var last = Date()
+        var turnAuth = TurnAuth.detecting
+        private(set) var closed = false
         init(inbound: NWConnection) { self.inbound = inbound }
-        func close() { inbound.cancel(); outbound?.cancel(); outbound = nil }
+        func close() {
+            guard !closed else { return }
+            closed = true
+            inbound.cancel()
+            outbound?.cancel()
+            outbound = nil
+        }
     }
 
     /// Listens for calls at this UDP port, if it isn't already, and waits
@@ -1205,6 +1264,21 @@ final class Relay: @unchecked Sendable {
         }
     }
 
+    /// Credentials WebKit presents to the TURN relay; used when adapting an
+    /// upstream `--no-auth` TURN server to RFC 5766 long-term auth.
+    func callsAuth(username: String, credential: String) {
+        queue.async {
+            guard username != self.callsUsername || credential != self.callsCredential else { return }
+            self.callsUsername = username
+            self.callsCredential = credential
+            for flow in self.flows.values {
+                flow.outbound?.cancel()
+                flow.outbound = nil
+                flow.turnAuth = .detecting
+            }
+        }
+    }
+
     /// Where Hysteria forwards calls now; nil while it isn't up.
     func calls(to port: UInt16?) {
         queue.async {
@@ -1213,19 +1287,26 @@ final class Relay: @unchecked Sendable {
             for flow in self.flows.values {
                 flow.outbound?.cancel()
                 flow.outbound = nil
+                flow.turnAuth = .detecting
             }
         }
     }
 
+    private func closeFlow(_ flow: Flow) {
+        let key = ObjectIdentifier(flow)
+        if flows[key] === flow {
+            flows.removeValue(forKey: key)
+        }
+        flow.close()
+    }
+
     private func acceptFlow(_ inbound: NWConnection) {
         let flow = Flow(inbound: inbound)
-        let key = ObjectIdentifier(flow)
-        flows[key] = flow
-        inbound.stateUpdateHandler = { [weak self] state in
+        flows[ObjectIdentifier(flow)] = flow
+        inbound.stateUpdateHandler = { [weak self, weak flow] state in
             switch state {
             case .failed, .cancelled:
-                self?.flows[key]?.close()
-                self?.flows[key] = nil
+                if let flow { self?.closeFlow(flow) }
             default: break
             }
         }
@@ -1233,38 +1314,120 @@ final class Relay: @unchecked Sendable {
         receiveCalls(flow)
     }
 
+    private func deliverToClient(_ data: Data, flow: Flow) {
+        guard !flow.closed else { return }
+        let count = UInt64(data.count)
+        flow.inbound.send(content: data, completion: .contentProcessed { [weak self, weak flow] error in
+            guard let self, let flow, !flow.closed else { return }
+            if error != nil {
+                self.closeFlow(flow)
+                return
+            }
+            flow.last = Date()
+            self.down &+= count
+            self.sites["Calls", default: 0] &+= count
+        })
+    }
+
+    private func adaptTurnResponse(_ data: Data, flow: Flow) -> Data {
+        switch flow.turnAuth {
+        case .native:
+            return data
+        case .detecting:
+            guard let msg = StunTurn.parse(data) else { return data }
+            if msg.type == StunTurn.allocateError || msg.hasMessageIntegrity {
+                flow.turnAuth = .native
+                return data
+            }
+            if msg.type == StunTurn.allocateResponse {
+                let realm = "search"
+                let nonce = StunTurn.randomNonce()
+                let authKey = StunTurn.key(username: callsUsername, realm: realm, credential: callsCredential)
+                flow.turnAuth = .wrapNoAuth(realm: realm, nonce: nonce, key: authKey, cachedAllocate: data)
+                return StunTurn.make401Unauthorized(txid: msg.txid, realm: realm, nonce: nonce)
+            }
+            return data
+        case .wrapNoAuth(_, _, let authKey, _):
+            guard let msg = StunTurn.parse(data) else { return data }
+            if StunTurn.signedResponses.contains(msg.type), !msg.hasMessageIntegrity {
+                return StunTurn.sign(data, key: authKey) ?? data
+            }
+            return data
+        }
+    }
+
     private func receiveCalls(_ flow: Flow) {
+        guard !flow.closed else { return }
         flow.inbound.receiveMessage { [weak self, weak flow] data, _, _, error in
-            guard let self, let flow, error == nil else { return }
+            guard let self, let flow, !flow.closed else { return }
+            if error != nil {
+                self.closeFlow(flow)
+                return
+            }
             if let data, !data.isEmpty, let port = self.callsUpstream {
                 flow.last = Date()
                 self.up &+= UInt64(data.count)
                 self.sites["Calls", default: 0] &+= UInt64(data.count)
-                self.outbound(flow, port).send(content: data, completion: .idempotent)
+                if case .wrapNoAuth(let realm, let nonce, let authKey, let cached) = flow.turnAuth,
+                   let msg = StunTurn.parse(data), msg.type == StunTurn.allocateRequest {
+                    if msg.hasMessageIntegrity {
+                        if let signed = StunTurn.sign(cached, key: authKey, txid: msg.txid) {
+                            self.deliverToClient(signed, flow: flow)
+                        }
+                    } else {
+                        let unauthorized = StunTurn.make401Unauthorized(txid: msg.txid, realm: realm, nonce: nonce)
+                        self.deliverToClient(unauthorized, flow: flow)
+                    }
+                } else {
+                    self.outbound(flow, port: port).send(content: data, completion: .idempotent)
+                }
             }
             self.receiveCalls(flow)
         }
     }
 
-    private func outbound(_ flow: Flow, _ port: UInt16) -> NWConnection {
+    private func outbound(_ flow: Flow, port: UInt16) -> NWConnection {
         if let made = flow.outbound { return made }
         let made = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!, using: .udp)
         flow.outbound = made
-        made.start(queue: queue)
-        func back() {
-            made.receiveMessage { [weak self, weak flow] data, _, _, error in
-                guard let self, let flow, error == nil, flow.outbound === made else { return }
-                if let data, !data.isEmpty {
-                    flow.last = Date()
-                    self.down &+= UInt64(data.count)
-                    self.sites["Calls", default: 0] &+= UInt64(data.count)
-                    flow.inbound.send(content: data, completion: .idempotent)
+        made.stateUpdateHandler = { [weak flow, weak made] state in
+            switch state {
+            case .failed:
+                guard let made else { return }
+                if let flow, flow.outbound === made {
+                    flow.outbound = nil
+                    flow.turnAuth = .detecting
                 }
-                back()
+                made.cancel()
+            case .cancelled:
+                if let flow, let made, flow.outbound === made {
+                    flow.outbound = nil
+                    flow.turnAuth = .detecting
+                }
+            default: break
             }
         }
-        back()
+        made.start(queue: queue)
+        receiveOutbound(flow, outbound: made)
         return made
+    }
+
+    private func receiveOutbound(_ flow: Flow, outbound made: NWConnection) {
+        guard !flow.closed, flow.outbound === made else { return }
+        made.receiveMessage { [weak self, weak flow, weak made] data, _, _, error in
+            guard let self, let flow, let made, !flow.closed, flow.outbound === made else { return }
+            if error != nil {
+                flow.outbound = nil
+                flow.turnAuth = .detecting
+                made.cancel()
+                return
+            }
+            if let data, !data.isEmpty {
+                let reply = self.adaptTurnResponse(data, flow: flow)
+                self.deliverToClient(reply, flow: flow)
+            }
+            self.receiveOutbound(flow, outbound: made)
+        }
     }
 
     /// Flows quiet for five minutes — a call long over — are let go.
@@ -1275,9 +1438,8 @@ final class Relay: @unchecked Sendable {
             guard let self else { return }
             self.sweeping = false
             let stale = Date().addingTimeInterval(-300)
-            for (key, flow) in self.flows where flow.last < stale {
-                flow.close()
-                self.flows[key] = nil
+            for flow in Array(self.flows.values) where flow.last < stale {
+                self.closeFlow(flow)
             }
             if self.callsListener != nil { self.sweep() }
         }
@@ -1405,5 +1567,203 @@ final class Relay: @unchecked Sendable {
             onClose?()
             onClose = nil
         }
+    }
+}
+
+/// Minimal RFC 5389 / RFC 5766 STUN/TURN framing and signing helper for
+/// adapting an upstream `--no-auth` TURN server to WebKit's libwebrtc
+/// long-term credential expectations.
+enum StunTurn {
+    static let magicCookie: UInt32 = 0x2112_A442
+    static let allocateRequest: UInt16 = 0x0003
+    static let allocateResponse: UInt16 = 0x0103
+    static let allocateError: UInt16 = 0x0113
+    static let signedResponses: Set<UInt16> = [
+        0x0103, 0x0104, 0x0108, 0x0109,
+        0x0114, 0x0118, 0x0119,
+    ]
+
+    static let attrMessageIntegrity: UInt16 = 0x0008
+    static let attrErrorCode: UInt16 = 0x0009
+    static let attrXorPeerAddress: UInt16 = 0x0012
+    static let attrRealm: UInt16 = 0x0014
+    static let attrNonce: UInt16 = 0x0015
+    static let attrXorRelayedAddress: UInt16 = 0x0016
+    static let attrXorMappedAddress: UInt16 = 0x0020
+    static let attrFingerprint: UInt16 = 0x8028
+    private static let fingerprintXor: UInt32 = 0x5354_554E
+
+    struct Message {
+        let type: UInt16
+        let txid: Data
+        let hasMessageIntegrity: Bool
+    }
+
+    private static let crcTable: [UInt32] = (0..<256).map { i in
+        var c = UInt32(i)
+        for _ in 0..<8 {
+            c = (c & 1) != 0 ? (0xEDB8_8320 ^ (c >> 1)) : (c >> 1)
+        }
+        return c
+    }
+
+    static func crc32(_ data: Data) -> UInt32 {
+        data.withUnsafeBytes { raw in
+            var crc: UInt32 = 0xFFFF_FFFF
+            for byte in raw {
+                crc = crcTable[Int((crc ^ UInt32(byte)) & 0xFF)] ^ (crc >> 8)
+            }
+            return crc ^ 0xFFFF_FFFF
+        }
+    }
+
+    static func key(username: String, realm: String, credential: String) -> SymmetricKey {
+        let digest = Insecure.MD5.hash(data: Data("\(username):\(realm):\(credential)".utf8))
+        return SymmetricKey(data: Data(digest))
+    }
+
+    static func randomNonce() -> String {
+        String(format: "%016llx", UInt64.random(in: .min ... .max))
+    }
+
+    static func parse(_ data: Data) -> Message? {
+        data.withUnsafeBytes { raw -> Message? in
+            guard raw.count >= 20,
+                  (raw[0] & 0xC0) == 0,
+                  readUInt32(raw, at: 4) == magicCookie else { return nil }
+            let length = Int(readUInt16(raw, at: 2))
+            guard length % 4 == 0, 20 + length <= raw.count else { return nil }
+            let end = 20 + length
+            var offset = 20
+            var hasMI = false
+            while offset < end {
+                guard offset + 4 <= end else { return nil }
+                let attrType = readUInt16(raw, at: offset)
+                let attrLen = Int(readUInt16(raw, at: offset + 2))
+                let padded = (attrLen + 3) & ~3
+                guard offset + 4 + padded <= end else { return nil }
+                if attrType == attrMessageIntegrity { hasMI = true }
+                offset += 4 + padded
+            }
+            return Message(type: readUInt16(raw, at: 0), txid: Data(raw[8..<20]), hasMessageIntegrity: hasMI)
+        }
+    }
+
+    static func make401Unauthorized(txid: Data, realm: String, nonce: String) -> Data {
+        precondition(txid.count == 12)
+        var body = Data()
+        var errorCode = Data([0x00, 0x00, 0x04, 0x01])
+        errorCode.append(contentsOf: "Unauthorized".utf8)
+        appendAttribute(to: &body, type: attrErrorCode, value: errorCode)
+        appendAttribute(to: &body, type: attrRealm, value: Data(realm.utf8))
+        appendAttribute(to: &body, type: attrNonce, value: Data(nonce.utf8))
+
+        var out = Data(capacity: 20 + body.count + 8)
+        appendUInt16(to: &out, allocateError)
+        appendUInt16(to: &out, UInt16(body.count + 8))
+        appendUInt32(to: &out, magicCookie)
+        out.append(txid)
+        out.append(body)
+        appendFingerprint(to: &out)
+        return out
+    }
+
+    static func sign(_ packet: Data, key: SymmetricKey, txid overrideTxid: Data? = nil) -> Data? {
+        if let overrideTxid, overrideTxid.count != 12 { return nil }
+        return packet.withUnsafeBytes { raw -> Data? in
+            guard raw.count >= 20,
+                  (raw[0] & 0xC0) == 0,
+                  readUInt32(raw, at: 4) == magicCookie else { return nil }
+            let length = Int(readUInt16(raw, at: 2))
+            guard length % 4 == 0, 20 + length <= raw.count else { return nil }
+            let newTxid: [UInt8]? = overrideTxid.flatMap { txid in
+                let bytes = Array(txid)
+                return bytes.elementsEqual(raw[8..<20]) ? nil : bytes
+            }
+            let end = 20 + length
+            var body = Data()
+            var offset = 20
+            while offset < end {
+                guard offset + 4 <= end else { return nil }
+                let attrType = readUInt16(raw, at: offset)
+                let attrLen = Int(readUInt16(raw, at: offset + 2))
+                let padded = (attrLen + 3) & ~3
+                let next = offset + 4 + padded
+                guard next <= end else { return nil }
+                if attrType != attrMessageIntegrity && attrType != attrFingerprint {
+                    if let newTxid,
+                       attrType == attrXorMappedAddress || attrType == attrXorRelayedAddress || attrType == attrXorPeerAddress,
+                       attrLen == 20,
+                       raw[offset + 5] == 0x02 {
+                        body.append(contentsOf: raw[offset..<(offset + 12)])
+                        for i in 0..<12 {
+                            body.append(raw[offset + 12 + i] ^ raw[8 + i] ^ newTxid[i])
+                        }
+                    } else {
+                        body.append(contentsOf: raw[offset..<next])
+                    }
+                }
+                offset = next
+            }
+            let lengthWithMI = body.count + 24
+            let lengthWithFP = lengthWithMI + 8
+            guard lengthWithFP <= Int(UInt16.max) else { return nil }
+
+            var out = Data(capacity: 20 + lengthWithFP)
+            appendUInt16(to: &out, readUInt16(raw, at: 0))
+            appendUInt16(to: &out, UInt16(lengthWithMI))
+            appendUInt32(to: &out, magicCookie)
+            if let overrideTxid {
+                out.append(overrideTxid)
+            } else {
+                out.append(contentsOf: raw[8..<20])
+            }
+            out.append(body)
+
+            let mac = HMAC<Insecure.SHA1>.authenticationCode(for: out, using: key)
+            appendAttribute(to: &out, type: attrMessageIntegrity, value: Data(mac))
+
+            out[2] = UInt8((lengthWithFP >> 8) & 0xFF)
+            out[3] = UInt8(lengthWithFP & 0xFF)
+            appendFingerprint(to: &out)
+            return out
+        }
+    }
+
+    private static func appendFingerprint(to data: inout Data) {
+        let fp = crc32(data) ^ fingerprintXor
+        var value = Data(capacity: 4)
+        appendUInt32(to: &value, fp)
+        appendAttribute(to: &data, type: attrFingerprint, value: value)
+    }
+
+    private static func appendAttribute(to data: inout Data, type: UInt16, value: Data) {
+        appendUInt16(to: &data, type)
+        appendUInt16(to: &data, UInt16(value.count))
+        data.append(value)
+        let pad = (4 - (value.count % 4)) % 4
+        if pad > 0 {
+            data.append(contentsOf: repeatElement(UInt8(0), count: pad))
+        }
+    }
+
+    private static func readUInt16(_ raw: UnsafeRawBufferPointer, at offset: Int) -> UInt16 {
+        UInt16(raw[offset]) << 8 | UInt16(raw[offset + 1])
+    }
+
+    private static func readUInt32(_ raw: UnsafeRawBufferPointer, at offset: Int) -> UInt32 {
+        UInt32(raw[offset]) << 24 | UInt32(raw[offset + 1]) << 16 | UInt32(raw[offset + 2]) << 8 | UInt32(raw[offset + 3])
+    }
+
+    private static func appendUInt16(to data: inout Data, _ value: UInt16) {
+        data.append(UInt8((value >> 8) & 0xFF))
+        data.append(UInt8(value & 0xFF))
+    }
+
+    private static func appendUInt32(to data: inout Data, _ value: UInt32) {
+        data.append(UInt8((value >> 24) & 0xFF))
+        data.append(UInt8((value >> 16) & 0xFF))
+        data.append(UInt8((value >> 8) & 0xFF))
+        data.append(UInt8(value & 0xFF))
     }
 }

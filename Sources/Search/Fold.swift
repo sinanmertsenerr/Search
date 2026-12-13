@@ -156,6 +156,14 @@ struct Fold: View {
         .onChange(of: browser.fieldInColumn) { _, open in
             if !open, !inside, browser.peeking { peek(false) }
         }
+        // And for the bookmarks or translation popover anchored to the column:
+        // the column stays out while either popover is open (#88).
+        .onChange(of: browser.bookmarksOpen) { _, open in
+            if !open, !inside, browser.peeking { peek(false) }
+        }
+        .onChange(of: browser.translationOpen) { _, open in
+            if !open, !inside, browser.peeking { peek(false) }
+        }
     }
 
     /// Folded, and not taken over by a page filling the screen.
@@ -319,7 +327,7 @@ struct Fold: View {
             guard leaving == nil else { return }
             let going = DispatchWorkItem {
                 leaving = nil
-                guard browser.editingTab == nil, !browser.fieldInColumn else { return }
+                guard browser.editingTab == nil, !browser.fieldInColumn, !browser.bookmarksOpen, !browser.translationOpen else { return }
                 browser.peek(false)
             }
             leaving = going
