@@ -519,6 +519,103 @@ class TestSwebCliMock(unittest.TestCase):
 
         self.assertEqual(self.run_sweb(["close"]).returncode, 0)
 
+    def test_p0_fixes_numeric_queries_new_subcommands_and_contract_v2_flags(self) -> None:
+        # 1. Numeric find & js queries must NEVER hijack first token as tab ID!
+        self.srv.register_page(
+            "https://cli-v2.test/report",
+            title="Annual Report 2026",
+            body_text="2026 report highlights.",
+            elements=[
+                {"ref": "r1", "role": "heading", "name": "2026 report", "x": 100, "y": 50},
+                {"ref": "r2", "role": "textbox", "name": "Search", "x": 200, "y": 120, "el_id": "search-input"},
+                {"ref": "r3", "role": "button", "name": "Submit", "x": 320, "y": 120, "el_id": "submit-btn"},
+                {"ref": "r4", "role": "file", "name": "Upload", "x": 0, "y": 0, "hidden": True, "el_id": "file-upload"},
+                {"ref": "r5", "role": "link", "name": "Footer", "x": 100, "y": 1500, "offscreen": True},
+            ],
+        )
+        r_open = self.run_sweb(["open", "https://cli-v2.test/report"])
+        self.assertEqual(r_open.returncode, 0, r_open.stderr)
+
+        r_find = self.run_sweb(["find", "2026", "report"])
+        self.assertEqual(r_find.returncode, 0, r_find.stderr)
+        self.assertIn("2026 report", r_find.stdout)
+
+        r_js = self.run_sweb(["js", "1", "+", "1"])
+        self.assertEqual(r_js.returncode, 0, r_js.stderr)
+        self.assertEqual(r_js.stdout.strip(), "2")
+
+        # 2. --compact / --no-coords / --reader flags
+        r_read_c = self.run_sweb(["read", "--compact"])
+        self.assertEqual(r_read_c.returncode, 0, r_read_c.stderr)
+        self.assertNotIn("@200,120", r_read_c.stdout)
+        self.assertNotIn("(offscreen)", r_read_c.stdout)
+
+        r_txt_r = self.run_sweb(["text", "--reader"])
+        self.assertEqual(r_txt_r.returncode, 0, r_txt_r.stderr)
+        self.assertIn("# Annual Report 2026", r_txt_r.stdout)
+
+        # 3. New subcommands: capture (som), resize, dialog, upload
+        cap_path = os.path.join(self.srv.temp_dir, "cap.webp")
+        r_cap = self.run_sweb(["som", cap_path, "--webp"])
+        self.assertEqual(r_cap.returncode, 0, r_cap.stderr)
+        self.assertTrue(os.path.exists(cap_path))
+        self.assertIn("Annual Report 2026", r_cap.stdout)
+
+        r_res = self.run_sweb(["resize", "390", "844", "--mobile"])
+        self.assertEqual(r_res.returncode, 0, r_res.stderr)
+        self.assertIn("390×844", r_res.stdout)
+        self.assertIn("phone", r_res.stdout)
+
+        r_dlg = self.run_sweb(["dialog", "--accept", "--text", "yes"])
+        self.assertEqual(r_dlg.returncode, 0, r_dlg.stderr)
+        self.assertIn("accept", r_dlg.stdout)
+
+        up_file = os.path.join(self.srv.temp_dir, "doc.txt")
+        with open(up_file, "wb") as f:
+            f.write(b"upload payload")
+        r_up = self.run_sweb(["upload", "--match", "Upload", up_file])
+        self.assertEqual(r_up.returncode, 0, r_up.stderr)
+        self.assertIn("1 file", r_up.stdout)
+
+        # 4. act semantic --match / --norm / --observe / wait --url & --gone
+        r_fill = self.run_sweb(["act", "fill", "--match", "Search", "hello", "--observe", "viewport"])
+        self.assertEqual(r_fill.returncode, 0, r_fill.stderr)
+        self.assertIn('value="hello"', r_fill.stdout)
+
+        r_clk = self.run_sweb(["act", "click", "--match", "Submit", "--role", "button", "--observe", "diff"])
+        self.assertEqual(r_clk.returncode, 0, r_clk.stderr)
+
+        r_norm = self.run_sweb(["act", "click", "--norm", "500,300"])
+        self.assertEqual(r_norm.returncode, 0, r_norm.stderr)
+
+        r_wurl = self.run_sweb(["act", "wait", "--url", "cli-v2.test"])
+        self.assertEqual(r_wurl.returncode, 0, r_wurl.stderr)
+
+        r_wgone = self.run_sweb(["act", "wait", "--text", "NoSuchBanner", "--gone"])
+        self.assertEqual(r_wgone.returncode, 0, r_wgone.stderr)
+
+        # 5. flow --open --auto-close --observe diff + fetch --reader
+        r_flow = self.run_sweb(
+            [
+                "flow",
+                "--open",
+                "https://cli-v2.test/report",
+                "--auto-close",
+                "--observe",
+                "viewport",
+                "--steps",
+                '[{"do":"fill","match":"Search","value":"flowed"}]',
+            ]
+        )
+        self.assertEqual(r_flow.returncode, 0, r_flow.stderr)
+        self.assertIn('value="flowed"', r_flow.stdout)
+
+        r_fetch_r = self.run_sweb(["fetch", "https://cli-v2.test/report", "--reader"])
+        self.assertEqual(r_fetch_r.returncode, 0, r_fetch_r.stderr)
+        self.assertIn("# Annual Report 2026", r_fetch_r.stdout)
+
+        self.assertEqual(self.run_sweb(["close"]).returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

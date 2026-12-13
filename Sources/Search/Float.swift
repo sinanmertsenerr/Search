@@ -96,7 +96,7 @@ final class Float {
         // Kept once a move or a resize is over, not on each step of one: at
         // the end of a resize by its edges, as it closes (see drop), and as
         // the app quits with it open, which closes nothing.
-        let keep: (Notification.Name, AnyObject) -> NSObjectProtocol = { name, object in
+        let keep: (Notification.Name, AnyObject) -> NSObjectProtocol = { [weak panel] name, object in
             NotificationCenter.default.addObserver(forName: name, object: object, queue: .main) { [weak panel] _ in
                 MainActor.assumeIsolated {
                     if let panel { Float.remembered = panel.frame }

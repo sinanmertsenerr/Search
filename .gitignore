@@ -10,3 +10,7 @@ build/
 *.provisionprofile
 *.p12
 *.mobileprovision
+
+# Python bytecode — regenerated on import.
+__pycache__/
+*.pyc

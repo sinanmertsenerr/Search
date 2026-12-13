@@ -172,6 +172,7 @@ extension Browser {
             done?("already going to sleep")
             return
         }
+        let touchedAt = tab.touched
         var settled = false
         var answeredUnsaved = false
         let finish: (String) -> Void = { [weak self] reason in
@@ -182,6 +183,9 @@ extension Browser {
         }
         let putToSleep: (Tab, Data?) -> Void = { [weak self] tab, picture in
             guard let self else { return finish("gone") }
+            if tab.touched != touchedAt {
+                return finish("looked at")
+            }
             if let reason = self.awake(because: tab, heavy: heavy) {
                 return finish(reason)
             }
@@ -204,6 +208,10 @@ extension Browser {
             guard let self, let tab else { return finish("gone") }
             if typed {
                 finish("holding something typed")
+                return
+            }
+            if tab.touched != touchedAt {
+                finish("looked at")
                 return
             }
             if let reason = self.awake(because: tab, heavy: heavy) {

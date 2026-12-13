@@ -22,9 +22,12 @@ final class Links: NSObject, NSApplicationDelegate {
     /// owed the last second or so of browsing anywhere to finish writing it
     /// down on their own.
     private static var flush: (() -> Void)?
+    /// Clean shutdown on SIGTERM so `bench.sock` is unlinked rather than left stale on disk.
+    private var sigtermSource: DispatchSourceSignal?
 
     func applicationWillTerminate(_ notification: Notification) {
         Links.flush?()
+        MainActor.assumeIsolated { Bench.shared.stop() }
     }
 
     /// Downloads still coming in are asked about first, and kept to go on
@@ -64,6 +67,14 @@ final class Links: NSObject, NSApplicationDelegate {
     /// for AppKit's.
     func applicationWillFinishLaunching(_ notification: Notification) {
         Links.watchForTrouble()
+        signal(SIGTERM, SIG_IGN)
+        let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        term.setEventHandler {
+            MainActor.assumeIsolated { Bench.shared.stop() }
+            NSApp.terminate(nil)
+        }
+        term.resume()
+        sigtermSource = term
         let events = NSAppleEventManager.shared()
         events.setEventHandler(
             self, andSelector: #selector(handle(getURL:reply:)),
@@ -181,7 +192,7 @@ final class Links: NSObject, NSApplicationDelegate {
     /// Gives up waiting after a second or so and runs anyway — a launch
     /// started hidden has a window nobody can see yet.
     @MainActor
-    static func onceShown(_ then: @escaping () -> Void, tries: Int = 0) {
+    static func onceShown(_ then: @escaping @MainActor @Sendable () -> Void, tries: Int = 0) {
         let shown = NSApp.windows.contains { $0.isVisible && $0.contentView != nil && !($0 is Room) }
         if shown || tries > 40 {
             DispatchQueue.main.async(execute: then)

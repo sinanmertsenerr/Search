@@ -198,7 +198,8 @@ enum ExtensionNative {
 /// One host program and the framing Chrome uses to talk to it.
 @available(macOS 15.4, *)
 final class HostPipe: @unchecked Sendable {
-    /// Chrome's native messaging caps both incoming and outgoing frames at 1 MiB.
+    /// Chrome's native messaging caps host-to-browser frames at 1 MiB; Search
+    /// enforces the same 1 MiB ceiling in both directions.
     private static let maxFrame = 1 << 20
     /// Bound replies buffered for `readOne()` before a caller registers.
     private static let maxUnread = 64
@@ -217,6 +218,10 @@ final class HostPipe: @unchecked Sendable {
     /// on a host that is busy writing back, which `lock` must not.
     private let writing = NSLock()
     private var inputClosed = false
+    /// Ensures at most one fallback `closeInput()` is queued onto the global
+    /// pool while `writing` is contended (e.g. repeated `stopOrphans()` calls
+    /// against a wedged host). Protected by `lock`.
+    private var inputCloseQueued = false
     private var waiters: [CheckedContinuation<Any?, Error>] = []
     /// Replies that arrived for `sendNativeMessage` (no `onMessage` handler)
     /// before `readOne()` registered in `waiters`.
@@ -388,8 +393,9 @@ final class HostPipe: @unchecked Sendable {
     }
 
     /// Closes stdin immediately when `writing` is uncontended; if a `write()`
-    /// is still unwinding on another thread, hands the close off so `stop()`
-    /// and `finish()` never deadlock waiting on a blocked pipe write.
+    /// is still unwinding on another thread, hands the close off once so
+    /// repeated `stop()`/`stopOrphans()` calls never pile up blocked global
+    /// worker threads or deadlock waiting on a blocked pipe write.
     private func closeInputNonBlocking() {
         if writing.try() {
             if !inputClosed {
@@ -397,7 +403,14 @@ final class HostPipe: @unchecked Sendable {
                 try? input.fileHandleForWriting.close()
             }
             writing.unlock()
-        } else {
+            return
+        }
+        let shouldQueue = lock.withLock {
+            if inputCloseQueued { return false }
+            inputCloseQueued = true
+            return true
+        }
+        if shouldQueue {
             DispatchQueue.global().async { self.closeInput() }
         }
     }

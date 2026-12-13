@@ -162,6 +162,7 @@ struct SideBar: View {
         .animation(Motion.settle, value: browser.pinnedCount)
         .animation(Motion.settle, value: browser.keptCount)
         .animation(Motion.settle, value: prefs.pinnedFolded)
+        .animation(Motion.settle, value: prefs.newTabSpot)
         .animation(Motion.settle, value: browser.groups)
         .animation(Motion.settle, value: browser.closedGroups.map(\.id))
         .onChange(of: holdingLine) { _, holding in if !holding { letGoOfLine() } }
@@ -329,7 +330,7 @@ struct SideBar: View {
                 }
                 .padding(.bottom, 10)
             }
-            ForEach(SideBar.pieces(of: row.tabs, active: row.active, folded: prefs.pinnedFolded, groups: row.groups)) { piece in
+            ForEach(SideBar.pieces(of: row.tabs, active: row.active, folded: prefs.pinnedFolded, groups: row.groups, freeFirst: browser.freeFirst)) { piece in
                 switch piece {
                 case .heading:
                     PinnedHeading(prefs: prefs, open: open)
@@ -372,7 +373,11 @@ struct SideBar: View {
 
     /// What is drawn under the line with Clear, all of it a line's height.
     private var lines: [Piece] {
-        SideBar.lines(of: browser.tabs, active: browser.activeID, groups: browser.groups, closed: browser.closedGroups)
+        SideBar.lines(
+            of: browser.tabs, active: browser.activeID,
+            groups: browser.groups, closed: browser.closedGroups,
+            freeFirst: browser.freeFirst
+        )
     }
 
     // MARK: - the pinned squares
@@ -585,7 +590,37 @@ struct SideBar: View {
         }
         let free = looseTabs.filter { $0.group == nil && $0.id != tab.id }
         let at = max(0, nearest(from: head + CGFloat(kept) * step + SideBar.divider))
-        for piece in others(than: tab.id).dropFirst(at) {
+        let under = others(than: tab.id)
+        if browser.freeFirst {
+            let wasFree = tab.place == .loose && tab.group == nil
+            if at < free.count || (wasFree && at == free.count) {
+                return .free(min(at, free.count))
+            }
+            let groupAt = wasFree ? at - 1 : at
+            for piece in under.dropFirst(groupAt) {
+                switch piece {
+                case .group(let group, _):
+                    return .group(group.id, group.folded ? nil : 0)
+                case .tab(let other):
+                    if let id = other.group {
+                        // Folded, the one tab showing is no place to aim between.
+                        guard browser.groups.first(where: { $0.id == id })?.folded == false else { return .group(id, nil) }
+                        let beside = looseTabs.filter { $0.group == id && $0.id != tab.id }
+                        return .group(id, beside.firstIndex { $0.id == other.id })
+                    }
+                    return .free(free.firstIndex { $0.id == other.id } ?? free.count)
+                default:
+                    continue
+                }
+            }
+            if case .tab(let last) = under.last, let id = last.group,
+               tab.group == id, browser.groups.first(where: { $0.id == id })?.folded == false {
+                let beside = looseTabs.filter { $0.group == id && $0.id != tab.id }
+                return .group(id, beside.count)
+            }
+            return .free(free.count)
+        }
+        for piece in under.dropFirst(at) {
             switch piece {
             case .group(let group, _):
                 return .group(group.id, group.folded ? nil : 0)
@@ -676,7 +711,7 @@ struct SideBar: View {
                 if case .tab(let tab) = under[$0] { return tab.group == nil }
                 return false
             }
-            gap = slot < free.count ? free[slot] : under.count
+            gap = slot < free.count ? free[slot] : (browser.freeFirst ? free.count : under.count)
         }
         var now: [AnyHashable: Int] = [:]
         for (index, piece) in drawn.enumerated() { now[piece.id] = index }
@@ -716,7 +751,8 @@ struct SideBar: View {
     /// Folded, the pinned line on screen still shows (see `shownKept`).
     private static func pieces(
         of tabs: [Tab], active: Tab.ID?, folded: Bool,
-        groups: [TabGroup] = [], closed: [ClosedGroup] = []
+        groups: [TabGroup] = [], closed: [ClosedGroup] = [],
+        freeFirst: Bool = false
     ) -> [Piece] {
         let kept = tabs.filter { $0.place == .kept }
         var pieces: [Piece] = []
@@ -725,27 +761,32 @@ struct SideBar: View {
             pieces += kept.filter { !folded || $0.id == active }.map(Piece.tab)
         }
         pieces.append(.divider)
-        pieces += lines(of: tabs, active: active, groups: groups, closed: closed)
+        pieces += lines(of: tabs, active: active, groups: groups, closed: closed, freeFirst: freeFirst)
         return pieces
     }
 
     /// The pieces under the divider: the groups, each line followed by the
-    /// tabs it shows, and then the tabs in no group. A folded group still
-    /// shows the tab you are on, as the pinned lines do.
-    private static func lines(of tabs: [Tab], active: Tab.ID?, groups: [TabGroup], closed: [ClosedGroup]) -> [Piece] {
+    /// tabs it shows, and the tabs in no group — either above the groups when
+    /// new tabs open at the top, or after them. A folded group still shows the
+    /// tab you are on, as the pinned lines do.
+    private static func lines(
+        of tabs: [Tab], active: Tab.ID?,
+        groups: [TabGroup], closed: [ClosedGroup],
+        freeFirst: Bool = false
+    ) -> [Piece] {
         let loose = tabs.filter { $0.place == .loose }
         var waiting = closed.sorted { $0.at < $1.at }
-        var lines: [Piece] = []
+        var groupLines: [Piece] = []
         for (index, group) in groups.enumerated() {
-            while let next = waiting.first, next.at <= index { lines.append(.closed(waiting.removeFirst())) }
+            while let next = waiting.first, next.at <= index { groupLines.append(.closed(waiting.removeFirst())) }
             let members = loose.filter { $0.group == group.id }
             guard !members.isEmpty else { continue }
-            lines.append(.group(group, members))
-            lines += members.filter { !group.folded || $0.id == active }.map(Piece.tab)
+            groupLines.append(.group(group, members))
+            groupLines += members.filter { !group.folded || $0.id == active }.map(Piece.tab)
         }
-        lines += waiting.map(Piece.closed)
-        lines += loose.filter { $0.group == nil }.map(Piece.tab)
-        return lines
+        groupLines += waiting.map(Piece.closed)
+        let freeLines = loose.filter { $0.group == nil }.map(Piece.tab)
+        return freeFirst ? freeLines + groupLines : groupLines + freeLines
     }
 
     /// A tab's line with the air under it, and in a group, set in from the
@@ -858,7 +899,8 @@ struct SideBar: View {
         return VStack(alignment: .leading, spacing: 0) {
             ForEach(SideBar.pieces(
                 of: browser.tabs, active: browser.activeID, folded: prefs.pinnedFolded,
-                groups: browser.groups, closed: browser.closedGroups
+                groups: browser.groups, closed: browser.closedGroups,
+                freeFirst: browser.freeFirst
             )) { piece in
                 switch piece {
                 case .heading:

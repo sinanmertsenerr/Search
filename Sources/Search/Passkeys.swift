@@ -605,7 +605,7 @@ final class PasskeyRelay: NSObject, WKScriptMessageHandlerWithReply {
     /// functions, and nothing of Search's is there for a page to find — no
     /// window.webkit, no global of its own. Requests go to Search's side as
     /// events on the window (see `bridge`).
-    static let page = """
+    nonisolated static let page = """
     (function () {
       if (!window.PublicKeyCredential || !window.CredentialsContainer) return;
       var proto = CredentialsContainer.prototype;

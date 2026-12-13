@@ -724,8 +724,9 @@ extension Translator {
         let first = readable.filter(usable.contains)
         let rest = usable.filter { !first.contains($0) }
         let fetching = source.flatMap { downloads[$0] } ?? []
-        let line = { (key: String) -> TranslateEntry in
-            .item(Translator.name(of: key), on: key == self.target, badge: fetching.contains(key) ? "Download" : nil) { [weak self, weak tab] in
+        let target = self.target
+        let line = { [weak self, weak tab] (key: String) -> TranslateEntry in
+            .item(Translator.name(of: key), on: key == target, badge: fetching.contains(key) ? "Download" : nil) { [weak self, weak tab] in
                 guard let self, let tab else { return }
                 choose(target: key, for: tab, browser: browser)
             }

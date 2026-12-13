@@ -1,101 +1,141 @@
-# Claude in Search
+# AI Agents in Search (Gemini, Antigravity & Claude)
 
-Claude Code, Antigravity, and terminal agents can drive Search natively over its local Unix domain socket (`bench.sock`) — opening tabs, reading compact interactive element trees with refs, executing multi-step flows, running parallel multi-tab reads, and capturing scaled screenshots.
+Gemini, Antigravity, Claude Code, and terminal agents can drive Search natively over its local Unix domain socket (`bench.sock`) with persistent keepalive connections — opening tabs, reading compact interactive element trees with refs, running semantic multi-step flows with fused diff observations, executing parallel multi-tab reads, and capturing Set-of-Mark screenshots.
 
-Everything in this folder (`search_client.py`, `search_mcp.py`, `search_cli.py`, and repo-root `./sweb`) uses **Python 3.9+ standard library only** — zero external dependencies.
+Everything in this folder (`search_client.py`, `search_mcp.py`, `search_cli.py`, and repo-root `./sweb`) uses **Python 3.9+ standard library only** — zero external dependencies. For unsandboxed terminals, Search also ships a native Swift **`gweb`** binary (~2.8 ms cold RTT).
 
 ## Set it up
 
-In Search, turn on Settings › General › **Let Claude use Search** and pick how far it reaches (see [Access levels](#access-levels)). It stays as you set it from one launch to the next.
+In Search, turn on Settings › General › **Let AI agents use Search** and pick how far agents reach (see [Access levels](#access-levels)). It stays as you set it from one launch to the next.
 
-Under it, **Connect Claude Code** walks through the rest and checks each step as you go:
+### Gemini / Antigravity / Gemini CLI (recommended 5-tool profile + `gweb`)
 
-1. **Claude Code** — found on this Mac, or *Copy install command* for Claude Code's own installer (`curl -fsSL https://claude.ai/install.sh | bash`).
-2. **Python 3** — the server and CLI need only the standard library. A Mac without Apple's command line tools gets *Install…*, Apple's own installer.
-3. **Search in Claude Code** — *Add to Claude Code* runs `claude mcp add` for you, with the copy of the server inside the app (`Search.app/Contents/Resources/search_mcp.py`), for every project. One that points at another copy, or at a file that's gone (the app moved, say), gets *Update*. A server of someone else's under the name `search` is never replaced.
-4. **Connection** — *Check connection* asks Claude Code to start the server, then goes through it to Search and back.
+Under Settings › General › **Connect Gemini / Antigravity**, Search can install `gweb` (`~/.local/bin/gweb`), link the `gemini-in-search` skill (`skill/gemini-in-search/SKILL.md`), configure Antigravity or Gemini CLI with `--profile gemini`, and run a live round-trip check.
 
-By hand, the same as the button does:
+By hand — **Antigravity** (`~/.gemini/config/mcp_config.json` or `~/.gemini/antigravity/mcp_config.json`):
+
+```json
+{
+  "mcpServers": {
+    "search": {
+      "command": "python3",
+      "args": ["/Applications/Search.app/Contents/Resources/search_mcp.py", "--profile", "gemini"]
+    }
+  }
+}
+```
+
+By hand — **Gemini CLI**:
+
+```sh
+gemini mcp add --scope user search python3 /Applications/Search.app/Contents/Resources/search_mcp.py -- --profile gemini
+```
+
+Or install the native Swift CLI (`~2.8 ms` cold start, zero schema tokens):
+
+```sh
+./gweb install   # symlinks ~/.local/bin/gweb
+gweb doctor      # verifies socket & access level
+```
+
+### Claude Code (full 21-tool profile)
+
+Under Settings › General › **Connect Claude Code**, or by hand:
 
 ```sh
 claude mcp add --scope user search -- python3 /Applications/Search.app/Contents/Resources/search_mcp.py
 ```
 
-From a checkout, `mcp/search_mcp.py` works the same way. To drive a `SEARCH_PROBE` test world instead of your browser, add `-e SEARCH_WORLD=test` (or `-e SEARCH_SOCKET=/path/to/bench.sock`).
+From a checkout, `mcp/search_mcp.py` works the same way (`--profile gemini` or default `--profile full`, or `SEARCH_MCP_PROFILE=gemini`). To drive a `SEARCH_PROBE` test world instead of your browser, add `-e SEARCH_WORLD=test` (or `-e SEARCH_SOCKET=/path/to/bench.sock`).
 
 ## Choosing the fastest interface
 
-All three interfaces share `mcp/search_client.py` and speak Search's `a.*` protocol directly over `bench.sock` (~0.01 ms connect, <4 ms `read_page`):
-
 | Interface | Best for | Speed / Ergonomics Advantage |
 |---|---|---|
-| **MCP server** (`mcp/search_mcp.py`) | Sandboxed agents (Antigravity default shell sandbox blocks `AF_UNIX`), Claude Desktop, or hosts without shell access | Zero approval prompts in sandboxed hosts; concurrent `ThreadPoolExecutor` dispatch, 1-call `browse`, expanded `batch`, MCP 2025 `annotations` (`readOnlyHint`), slim schemas (<12 KB) |
-| **Fast CLI** (`./sweb` → `mcp/search_cli.py`) | Coding agents with shell access (Claude Code Bash, unsandboxed terminals) | Zero MCP schema-discovery turns; 1-shot `fetch`, parallel `multi`, declarative `flow`, cross-call `read --diff`, pull-model spill-to-disk |
-| **Python SDK** (`mcp/search_client.py`) | "Code Mode" workflows with loops, filtering, conditionals, and assertions | 1 LLM turn for arbitrarily complex logic; intermediate DOMs never enter LLM context |
+| **MCP server (`--profile gemini`)** (`mcp/search_mcp.py --profile gemini`) | Sandboxed Gemini / Antigravity hosts (where shell sandbox blocks `AF_UNIX`) | **5 strictly-typed compound tools (~5.6 KB total)**, `from="gemini"`, keepalive socket pooling, `notifications/cancelled` abort, 24 KB auto-spill |
+| **Native Swift CLI (`gweb`)** (`./gweb` / `~/.local/bin/gweb`) | Unsandboxed shell, Gemini CLI, terminal workflows | **~2.8 ms** cold RTT, zero MCP schema overhead, compact Step DSL (`click? match="Accept"`), `pipe` NDJSON mode |
+| **MCP server (`--profile full`)** (`mcp/search_mcp.py`) | Claude Code / Claude Desktop backward compatibility | 21 repaired, strictly-typed tools (`from="claude"`), concurrent `ThreadPoolExecutor` dispatch, MCP 2025 `annotations` |
+| **Python Fast CLI (`./sweb`)** (`mcp/search_cli.py`) | Zero-build Python CLI with cross-call diff state | `fetch`, `multi`, `flow`, `read --compact --diff`, `capture`/`som`, `resize`, `dialog`, `upload` |
+| **Python SDK** (`mcp/search_client.py`) | "Code Mode" scripts with loops, filtering, conditionals, and assertions | 1 LLM turn; keepalive pooling + `TabHandle` context manager; intermediate DOMs stay out of LLM context |
 
 ## The MCP tools
 
+### Gemini 5-tool profile (`--profile gemini`)
+
+Designed to eliminate turn ping-pong and schema bloat (5 tools, ~5.6 KB, 100% strictly typed JSON Schema):
+
 | Tool | What it does |
 |---|---|
-| `browse` | **One-shot & parallel compound tool:** pass `url` (or `urls: [...]` for up to 12 concurrent tabs, default `workers: 6`) with `mode: "read" \| "text" \| "js" \| "audit"` (`audit` runs `read` + console errors + failed network requests concurrently), optional `wait`, `selector` scoping, `mobile`, `private`, `viewportOnly`, `max`, `maxChars`, and `keepOpen` (default `false` — auto-closes tabs in `finally`) |
-| `batch` | **Expanded multi-step runner:** executes any `a.*` verb (`open`, `close`, `tabs`, `navigate`, `wait`, `read`, `find`, `text`, `js`, `click`, `hover`, `type`, `fill`, `key`, `scroll`, `drag`, `shot`, `console`, `network`, `resize`, `show`, `dialog`, `upload`) plus local `sleep` in one call. Normalizes parameter aliases (`coordinate`, `modifiers`, `to_ref`, `scroll_direction`/`scroll_amount`, `key.text`), auto-carries `open` tab IDs into later steps, guarantees `close` cleanup on error, and supports `output: "compact" \| "last" \| "all" \| "errors"`, `stopOnError`, and `settle: false` (skips 120 ms post-action settle delay on `click`/`type`/`key`/`drag` steps) |
+| `web_browse` | **One-shot & parallel read:** `url` or `urls: [...]` (up to 12 concurrent tabs) with `mode: "read" \| "reader" \| "text" \| "js" \| "audit" \| "shot" \| "capture"`, optional `wait`, `selector`, `viewport_only` (default `true`), `coords` (default `false`), `keep_open` (default `false`), `private`, `mobile` |
+| `web_run` | **Single-turn multi-step flow:** optional `url` + `steps: [...]` + `auto_close` + smart `observe` (defaults to `"diff"` after mutating flows) + `step_seconds`. Every step supports semantic `match` (`role`, `nth`, `exact`, `wait_ms`), CSS `selector`, `ref`, normalized `norm: [x, y]` (`0..1000`), and `optional: true` (skips missing popups/cookie banners without aborting) |
+| `web_inspect` | **Read-only (`readOnlyHint: true`) page inspector:** `mode: "page" \| "diff" \| "find" \| "text" \| "reader" \| "console" \| "network" \| "audit" \| "shot" \| "capture" \| "tabs"`. `capture` returns an atomic Set-of-Mark (`[rN]`) image + compact DOM snapshot; `inline` defaults to `false` (disk pull-model) |
+| `web_eval` | **Page-world JS execution:** top-level `await`, optional `url` + `auto_close` for 1-turn extraction, automatic 24 KB spill to `/tmp/gweb-out-*.txt` (`0600`) |
+| `web_tab` | **Tab & browser control:** `action: "open" \| "close" \| "show" \| "resize" \| "dialog" \| "upload"` |
+
+### Full 21-tool profile (`--profile full`, default)
+
+| Tool | What it does |
+|---|---|
+| `browse` | **One-shot & parallel compound tool:** pass `url` (or `urls: [...]` for up to 12 concurrent tabs, default `workers: 6`) with `mode: "read" \| "reader" \| "text" \| "js" \| "audit" \| "shot" \| "capture"`, optional `wait`, `selector`, `mobile`, `private`, `viewportOnly`, `coords`, `max`, `maxChars`, and `keepOpen` (default `false` — auto-closes tabs in `finally`) |
+| `batch` | **Expanded multi-step runner:** executes any `a.*` verb (`open`, `close`, `tabs`, `navigate`, `wait`, `read`, `find`, `text`, `js`, `click`, `hover`, `type`, `fill`, `key`, `scroll`, `drag`, `shot`, `capture`, `console`, `network`, `resize`, `show`, `dialog`, `upload`, `sleep`) in a single keepalive `a.batch` call (with legacy fallback). Supports semantic `match`/`role`/`nth`, `norm`, `optional: true`, `observe`, `autoClose`, `stepSeconds`, `output: "compact" \| "last" \| "all" \| "errors"`, `stopOnError`, and `settle: false`. Preserves shot images/paths and returns MCP `isError: true` on step failures |
 | `tabs_context` | Lists accessible tabs (only needed when inspecting existing tabs; `browse`, `tabs_create`, and `navigate` work without calling this first) |
-| `tabs_create`, `tabs_close`, `tab_show` | Open a tab of Claude's (`mobile`, `private`, `wait: false`, `seconds`), close it, or bring it to the front |
-| `navigate` | Go to a URL, or `back`, `forward`, `reload`, `hard` (as ⇧⌘R), `empty` (clears site cache first); supports `wait: false` and `seconds` timeout |
-| `resize_page` | Resize a tab of Claude's (e.g. `390×844` with `mobile: true` for iPhone UA & layout) |
-| `read_page` | Interactive (`filter: "interactive"`) or all labeled (`filter: "all"`) elements with stable refs (`r12`, `f1.r4`) and `@x,y` CSS coordinates. Supports `ref` or CSS `selector` scoping, `diff: true` (delta vs last unscoped snapshot, auto-invalidated on navigation), and `viewport_only: true` (drops `(offscreen)` elements) |
+| `tabs_create`, `tabs_close`, `tab_show` | Open a tab (`mobile`, `private`, `wait: false`, `seconds`), close it, or bring it to the front |
+| `navigate` | Go to a URL, or `back`, `forward`, `reload`, `hard` (as ⇧⌘R), `empty` (clears site cache first); supports `wait: false`, `seconds`, and `observe` |
+| `resize_page` | Resize an agent tab (e.g. `390×844` with `mobile: true` for iPhone UA & layout) |
+| `read_page` | Interactive (`filter: "interactive"`) or all labeled (`filter: "all"`) elements with stable refs (`r12`, `f1.r4`). Supports `ref` or CSS `selector` scoping, `diff: true` (isolated per `(tab, filter, viewport_only, selector)` cache key), `viewport_only`, `coords`, and `compact` |
 | `find` | Finds elements by text, label, placeholder, role, id, or name |
-| `get_page_text` | Article/main text (or under one `ref`), with optional `max_chars` bound |
-| `computer` | Real NSEvent clicks, drags, typing, key chords, scrolls, hovers, waits, and screenshots. Supports `settle: false` on `click`/`type`/`key`/`drag` to skip the 120 ms post-action settle pause. `screenshot` supports `scale`, `quality`, `save_to_disk`, and `inline: false` (disk pull-model returning path + `imageId` without inline base64) |
-| `form_input` | Sets a field, `<select>`, checkbox, or radio directly (skips click/key settle pause) |
-| `upload_file`, `upload_image` | Uploads Mac files (up to 24 MB) or a prior `imageId` screenshot into a file input or drop zone |
-| `wait_for` | Waits for a CSS `selector`, `text`, or `idle: true` (loaded + no active fetch/XHR for 0.5 s) |
+| `get_page_text` | Article/main text (`mode: "reader"` for cleaned Markdown, or under one `ref`), with optional `max_chars` bound |
+| `computer` | Real NSEvent clicks, drags, typing, key chords (`keys`/`key`/`text`), scrolls, hovers, waits, and screenshots. Supports `ref`, `selector`, `match`, `coordinate`, `norm`, `observe`, and `settle: false`. `screenshot` defaults to `scale=0.5`, supports `max_dim`, `annotate` (Set-of-Mark), `save_to_disk`, and `inline: false` |
+| `form_input` | Sets a field, `<select>`, checkbox, or radio directly (`ref`, `selector`, or `match`, plus optional `observe`) |
+| `upload_file`, `upload_image` | Uploads Mac files (up to 24 MB) or a prior `imageId` screenshot into a file input (`ref`, `selector`, or `match`) |
+| `wait_for` | Waits for a CSS `selector`, `text`, `url`, `gone: true`, or `idle: true` (loaded + no active fetch/XHR for 0.5 s) |
 | `handle_dialog` | Pre-configures answers for alert/confirm/prompt/login dialogs or lists what was asked |
 | `javascript_tool` | Runs JS in the page's own world (supports top-level `await`), bounded by `max_chars` (default 32,768) |
-| `read_console_messages` | Console logs, uncaught errors, failed resources, CSP blocks (`onlyErrors`, `pattern`, `limit`, `clear`) |
-| `read_network_requests` | Document, asset, fetch, and XHR timings/statuses (`failed_only` / `onlyFailed`, `pattern`, `limit`, `clear`) |
+| `read_console_messages` | Console logs, uncaught errors, failed resources, CSP blocks (`onlyErrors`, `pattern`, `limit`, `clear`, `max_chars`) |
+| `read_network_requests` | Document, asset, fetch, and XHR timings/statuses (`failed_only` / `onlyFailed`, `pattern`, `limit`, `clear`, `max_chars`) |
 | `gif_creator` | Records browser actions as an animated GIF |
 
 ### MCP server performance & protocol upgrades
 
-- **Concurrent dispatch + JSON-RPC 2.0 batching:** `search_mcp.py` executes `tools/call` requests on a bounded `ThreadPoolExecutor(max_workers=8)` with thread-safe stdout locking and supports JSON-RPC 2.0 batch arrays, so parallel LLM tool calls execute concurrently against `bench.sock` instead of serially.
-- **MCP 2025 tool annotations:** Read-only tools declare `annotations: {"readOnlyHint": true, "idempotentHint": true}` so trusted MCP hosts can auto-approve inspection calls without interactive confirmation latency.
-- **Slim schemas & newline framing:** Tool definitions are deduplicated to stay under 12 KB wire size, and socket reads break immediately on `\n` without waiting for peer EOF.
+- **Keepalive socket pooling + `req_id` correlation:** `search_client.py` reuses persistent `AF_UNIX` connections (`"keepalive": true`) with automatic 1-retry reconnect fallback for older one-shot `Search.app` builds.
+- **Concurrent dispatch + `notifications/cancelled` socket abort:** `search_mcp.py` executes `tools/call` requests on a bounded `ThreadPoolExecutor(max_workers=8)`, supports JSON-RPC 2.0 batch arrays, aborts in-flight sockets immediately when the MCP host sends `notifications/cancelled`, and drains boundedly (`SHUTDOWN_GRACE_SECONDS`, default 5 s) on stdin EOF instead of hanging.
+- **Strict Gemini-compatible schemas & MCP 2025 annotations:** Zero untyped `{}` or bare `{"type": "object"}` properties in either profile, plus `readOnlyHint: true` on inspection tools.
+- **Auto-spill pull-model:** Oversized tool/CLI outputs (`>24 KB`) spill atomically to `/tmp/gweb-out-*.txt` (`0600`) with a compact head+tail preview.
 
-## Fast CLI (`./sweb`)
+## Fast CLI (`./gweb` & `./sweb`)
 
-`./sweb` (wrapper around `mcp/search_cli.py`) speaks the `a.*` protocol directly from any directory with zero MCP schema-loading overhead:
+Use native **`./gweb`** for lowest latency (~2.8 ms cold RTT) or Python **`./sweb`** (zero build step):
 
 ```sh
-# One-shot open -> wait -> extract -> close (supports --selector scoping)
-./sweb fetch https://example.com --text
-./sweb fetch http://localhost:3000 --audit --idle --viewport --selector 'main'
-./sweb fetch https://example.com --js 'document.title' --json
+# One-shot open -> wait -> extract -> close
+./gweb fetch https://example.com --reader
+./sweb fetch http://localhost:3000 --audit --idle --compact --selector 'main'
 
-# Parallel multi-URL fetch (positional args, --urls-file, or stdin; --workers up to 12)
-./sweb multi https://a.example https://b.example https://c.example --text --workers 8
-printf 'https://a.example\nhttps://b.example\n' | ./sweb multi --read
+# Parallel multi-URL fetch (up to 12 concurrent tabs)
+./gweb multi https://a.example https://b.example --reader --workers 8
+./sweb multi https://a.example https://b.example --text --workers 8
 
-# Declarative multi-step flow in 1 shell call (--no-settle skips 120ms pauses)
-./sweb flow --open https://example.com --close --no-settle --output last \
-  --steps '[{"do":"find","query":"More information"},{"do":"click","ref":"r1"},{"do":"read","viewport_only":true}]'
+# Single-call multi-step flow with semantic match, optional banner dismiss, and diff observation
+./gweb run http://localhost:3000 --close --observe diff \
+  -s 'click? match="Accept"' -s 'fill match="Email" "ada@example.com"' -s 'key Enter' -s 'wait text="Dashboard"'
+./sweb flow --open https://example.com --auto-close --observe diff --no-settle \
+  --steps '[{"do":"click","match":"More information"},{"do":"wait","url":"iana.org"}]'
 
-# Stateful interactive loop with cross-call snapshot diffs
+# Stateful interactive loop with semantic targeting, Set-of-Mark capture, and cross-call diffs
 ./sweb open http://localhost:3000
-./sweb read --viewport                 # or --selector 'main' / --ref r1
-./sweb act fill r2 "query"
-./sweb act key Enter --no-settle
-./sweb act navigate https://example.org --no-wait
-./sweb read --diff                     # prints only +added / -removed lines
-./sweb shot /tmp/check.jpg --scale 0.5 --quality 0.75
-./sweb console --errors
-./sweb network --failed
+./sweb capture /tmp/som.jpg --webp
+./sweb act click --match "Sign in" --role button --observe diff
+./sweb act fill --match "Search" "WebKit"
+./sweb read --diff
+./sweb resize 390 844 --mobile
+./sweb dialog --accept --text "ok"
+./sweb upload --match "Resume" /tmp/cv.pdf
 ./sweb close
 ```
 
-- **Global flags** (`--socket`, `--world`, `--timeout`, `--json`, `--spill-threshold`, `--no-spill`, `--state-file`) work before or after any subcommand.
-- **Atomic per-world state:** Active `tab_id` and per-tab `(url, lines)` snapshots persist in `/tmp/sweb-state-<uid>-<world_or_default>.json` (`0600`), enabling cross-call `read --diff` without re-querying `tabs`.
-- **Pull-model spill-to-disk:** Non-JSON output exceeding `--spill-threshold` (default 24,000 chars) automatically writes to `/tmp/sweb-out-<pid>-<ts>.txt` (`0600`) and prints the file path + char/line counts + head/tail preview.
+- **Global flags (`./sweb`):** `--socket`, `--world`, `--timeout`, `--json`, `--spill-threshold`, `--no-spill`, `--state-file` work before or after any subcommand.
+- **Atomic per-world state:** Active `tab_id` and per-tab snapshots persist in `/tmp/sweb-state-<uid>-<world_or_default>.json` (`0600`).
+- **Pull-model spill-to-disk:** Non-JSON output exceeding `--spill-threshold` (default 24,000 chars) writes to `/tmp/gweb-out-*.txt` (`0600`) and prints path + char/line counts + head/tail preview.
 - **Exit codes:** `0` success, `1` refused/runtime error (stderr), `2` usage error.
 
 ## Python SDK (`mcp/search_client.py` — Code Mode)
