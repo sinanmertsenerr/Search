@@ -453,8 +453,6 @@ final class Tab: ObservableObject, Identifiable {
     var onSearch: ((Tab, String) -> Void)?
     /// "Add to Search" was pressed on the Chrome Web Store page this tab shows.
     var onStoreAdd: ((Tab) -> Void)?
-    /// Swiped back with nowhere back to go: the tab is to be closed.
-    var onSwipeClose: ((Tab) -> Void)?
     /// The middle button was let go over a link. The browser opens it in a
     /// tab of its own beside this one, without leaving the page you are on.
     var onMiddleClick: ((Tab, URL) -> Void)?
@@ -712,10 +710,6 @@ final class Tab: ObservableObject, Identifiable {
         web.allowedTouchTypes = [.indirect]
         Swipe.calm(web)
         web.onPull = { [weak self] pull in self?.pull = pull }
-        web.onSwipeClose = { [weak self] in
-            guard let self else { return }
-            onSwipeClose?(self)
-        }
         web.onTouch = { [weak self] in self?.uncover() }
         web.searchName = { [weak self] in self?.searchName?() }
         web.onSearch = { [weak self] text in
@@ -1600,7 +1594,6 @@ final class Tab: ObservableObject, Identifiable {
         onPick = nil
         onPickEnd = nil
         onSignIn = nil
-        onSwipeClose = nil
         onField = nil
         onCredentials = nil
         onImmersed = nil
@@ -1631,7 +1624,6 @@ final class Tab: ObservableObject, Identifiable {
         Web.release(controller)
         controller.removeAllUserScripts()
         web.onPull = nil
-        web.onSwipeClose = nil
         web.onTouch = nil
         web.searchName = nil
         web.onSearch = nil
@@ -2044,10 +2036,6 @@ final class PageView: WKWebView {
     private var asked: Date?
     /// Already went somewhere, or was refused: nothing more this gesture.
     private var spent = false
-    /// Back with no page behind this one: letting go closes the tab instead.
-    private var closing = false
-    /// How the tab is closed; nil where a swipe should never close anything.
-    var onSwipeClose: (() -> Void)?
     private var armedNow = false
     private var showing = false
     private var going = false
@@ -2166,7 +2154,6 @@ final class PageView: WKWebView {
             free = nil
             asked = nil
             spent = false
-            closing = false
             armedNow = false
             showing = false
             // A disc still on its way out belongs to the last gesture. It is
@@ -2192,12 +2179,7 @@ final class PageView: WKWebView {
                     return
                 }
                 back = sideways > 0
-                // Nowhere back to go: the same swipe closes the tab, the way
-                // it does in Arc. ⇧⌘T brings it back.
-                closing = back && !canGoBack && onSwipeClose != nil
-                // Nowhere to go that way: nothing to show, and nothing more
-                // to read from this gesture.
-                if !closing, back ? !canGoBack : !canGoForward {
+                if back ? !canGoBack : !canGoForward {
                     spent = true
                     return
                 }
@@ -2272,7 +2254,7 @@ final class PageView: WKWebView {
             )
         }
         armedNow = armed
-        settle(Pull(back: back, travel: travel, armed: armed, going: false, closes: closing))
+        settle(Pull(back: back, travel: travel, armed: armed, going: false))
     }
 
     private func release() {
@@ -2284,13 +2266,8 @@ final class PageView: WKWebView {
             return
         }
         going = true
-        settle(Pull(back: back, travel: travel, armed: true, going: true, closes: closing))
-        if closing {
-            // After this event is done with the view, not while it is still
-            // inside it.
-            let close = onSwipeClose
-            DispatchQueue.main.async { close?() }
-        } else if back { goBack() } else { goForward() }
+        settle(Pull(back: back, travel: travel, armed: true, going: true))
+        if back { goBack() } else { goForward() }
         pulls += 1
         let mine = pulls
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) { [weak self] in
